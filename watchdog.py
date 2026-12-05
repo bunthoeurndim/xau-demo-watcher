@@ -65,8 +65,15 @@ def is_prime(now):
 
 def fetch_health(url, timeout=10):
     """Returns (health_dict_or_None, error_or_None)."""
+    # Cloudflare's bot check returns 403 to bare urllib (no UA), so
+    # send a plain browser-like User-Agent like curl does.
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        "Accept": "application/json",
+    })
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode() or "{}"), None
     except Exception as e:
         return None, f"{type(e).__name__}"
