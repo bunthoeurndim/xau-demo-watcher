@@ -107,6 +107,22 @@ def _git(args, cwd, env=None):
                           capture_output=True, text=True, timeout=120)
 
 
+def _repo_url(repo, token):
+    """HTTPS + token URL, or an SSH URL unchanged (auth via key file)."""
+    if repo.startswith("git@") or repo.startswith("ssh://"):
+        return repo
+    return repo.replace("https://", f"https://{token}@") if token else repo
+
+
+def _ssh_env():
+    """GIT_SSH_COMMAND for SSH repos, from STATE_SYNC_SSH_KEY (0600)."""
+    key = os.environ.get("STATE_SYNC_SSH_KEY", "").strip()
+    if not key:
+        return {}
+    return {"GIT_SSH_COMMAND": f"ssh -i {key} -o IdentitiesOnly=yes "
+                               "-o StrictHostKeyChecking=accept-new"}
+
+
 def push_snapshot(data_dir, repo=None, token=None, branch="data"):
     """Push the snapshot to the data repo's `branch`. Env-gated:
     needs STATE_SYNC_REPO and STATE_SYNC_TOKEN. Returns (ok, message).
@@ -114,20 +130,22 @@ def push_snapshot(data_dir, repo=None, token=None, branch="data"):
     watcher run because sync failed."""
     repo = repo or os.environ.get("STATE_SYNC_REPO", "").strip()
     token = token or os.environ.get("STATE_SYNC_TOKEN", "").strip()
-    if not repo or not token:
+    ssh = repo.startswith("git@") or repo.startswith("ssh://")
+    if not repo or (not token and not ssh):
         return False, "sync not configured (STATE_SYNC_REPO/STATE_SYNC_TOKEN unset)"
     snap = write_snapshot(data_dir)
     tmp = Path(tempfile.mkdtemp(prefix="xau_sync_"))
     try:
-        url = repo.replace("https://", f"https://{token}@")
+        url = _repo_url(repo, token)
+        env = _ssh_env()
         r = _git(["clone", "--quiet", "--branch", branch, "--single-branch",
-                  url, "repo"], cwd=tmp)
+                  url, "repo"], cwd=tmp, env=env)
         if r.returncode != 0:
             # Branch may not exist yet: clone default, then create it.
-            r = _git(["clone", "--quiet", url, "repo"], cwd=tmp)
+            r = _git(["clone", "--quiet", url, "repo"], cwd=tmp, env=env)
             if r.returncode != 0:
                 return False, "git clone failed"
-            _git(["checkout", "--orphan", branch], cwd=tmp / "repo")
+            _git(["checkout", "--orphan", branch], cwd=tmp / "repo", env=env)
         work = tmp / "repo"
         (work / "sync_snapshot.json").write_text(
             json.dumps(snap, indent=2), encoding="utf-8")
@@ -138,12 +156,12 @@ def push_snapshot(data_dir, repo=None, token=None, branch="data"):
             else:
                 p.write_text("\n".join(content) + ("\n" if content else ""),
                              encoding="utf-8")
-        _git(["add", "-A"], cwd=work)
+        _git(["add", "-A"], cwd=work, env=env)
         r = _git(["commit", "--quiet", "-m",
-                  f"state sync {snap['version']} {snap['updated_at']}"], cwd=work)
+                  f"state sync {snap['version']} {snap['updated_at']}"], cwd=work, env=env)
         if r.returncode != 0:
             return True, "nothing new to sync"
-        r = _git(["push", "--quiet", "origin", branch], cwd=work)
+        r = _git(["push", "--quiet", "origin", branch], cwd=work, env=env)
         if r.returncode != 0:
             return False, "git push failed"
         return True, f"synced version {snap['version']}"
@@ -157,13 +175,15 @@ def pull_snapshot(data_dir, repo=None, token=None, branch="data"):
     Returns (ok, message). Env-gated like push_snapshot."""
     repo = repo or os.environ.get("STATE_SYNC_REPO", "").strip()
     token = token or os.environ.get("STATE_SYNC_TOKEN", "").strip()
-    if not repo or not token:
+    ssh = repo.startswith("git@") or repo.startswith("ssh://")
+    if not repo or (not token and not ssh):
         return False, "sync not configured (STATE_SYNC_REPO/STATE_SYNC_TOKEN unset)"
     tmp = Path(tempfile.mkdtemp(prefix="xau_sync_"))
     try:
-        url = repo.replace("https://", f"https://{token}@")
+        url = _repo_url(repo, token)
+        env = _ssh_env()
         r = _git(["clone", "--quiet", "--branch", branch, "--single-branch",
-                  url, "repo"], cwd=tmp)
+                  url, "repo"], cwd=tmp, env=env)
         if r.returncode != 0:
             return False, "git clone failed"
         snap_path = tmp / "repo" / "sync_snapshot.json"
