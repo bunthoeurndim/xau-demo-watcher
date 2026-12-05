@@ -157,6 +157,11 @@ def push_snapshot(data_dir, repo=None, token=None, branch="data"):
                 p.write_text("\n".join(content) + ("\n" if content else ""),
                              encoding="utf-8")
         _git(["add", "-A"], cwd=work, env=env)
+        # Fresh clones (phone container, bare VMs) often have no git
+        # identity configured; without one `git commit` fails and the
+        # push silently reports "nothing new". Set a local identity.
+        _git(["config", "user.name", "xau-demo-watcher"], cwd=work, env=env)
+        _git(["config", "user.email", "xau-sync@localhost"], cwd=work, env=env)
         r = _git(["commit", "--quiet", "-m",
                   f"state sync {snap['version']} {snap['updated_at']}"], cwd=work, env=env)
         if r.returncode != 0:
