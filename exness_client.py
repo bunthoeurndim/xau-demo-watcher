@@ -42,18 +42,39 @@ HERE = Path(__file__).resolve().parent
 
 def data_dir():
     """Persistent data dir, OUTSIDE the code dir so a Homedroid redeploy
-    does not wipe state/logs. Override with the DATA_DIR env var."""
-    return Path(os.environ.get(
-        "DATA_DIR", str(Path.home() / ".xau-demo-watcher")))
+    does not wipe state/logs. Override with the DATA_DIR env var.
+    NOTE: Path('~/...') is NOT expanded by Path() -- expanduser() is
+    required, and on Homedroid the phone Home is bind-mounted at
+    /mnt/homedroid, which is the durable location, so prefer it when
+    it exists."""
+    env = os.environ.get("DATA_DIR", "").strip()
+    if env:
+        p = Path(os.path.expanduser(env))
+    else:
+        p = Path.home() / ".xau-demo-watcher"
+    mount = Path("/mnt/homedroid/.xau-demo-watcher")
+    if mount.exists() and p.name == ".xau-demo-watcher":
+        return mount
+    return p
+
+
+# Homedroid: phone Home bind-mounted inside the deployment container.
+HOMEDROID_CREDS_CANDIDATES = [
+    Path("/mnt/homedroid/.xau-demo-watcher/.credentials_demo"),
+    Path("/data/data/dev.homedroid/files/home/.xau-demo-watcher/.credentials_demo"),
+]
 
 
 def default_creds_path():
     env = os.environ.get("EXNESS_CREDENTIALS_FILE", "").strip()
     if env:
-        return Path(env)
+        return Path(os.path.expanduser(env))
     in_data = data_dir() / ".credentials_demo"
     if in_data.exists():
         return in_data
+    for cand in HOMEDROID_CREDS_CANDIDATES:
+        if cand.exists():
+            return cand
     return HERE / ".credentials_demo"
 
 

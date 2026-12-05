@@ -151,10 +151,16 @@ def latest_exit_for(paper_log_path, entry_time):
 def default_creds_path():
     env = os.environ.get("EXNESS_CREDENTIALS_FILE", "").strip()
     if env:
-        return Path(env)
+        return Path(os.path.expanduser(env))
     in_data = data_dir() / ".credentials_demo"
     if in_data.exists():
         return in_data
+    for cand in (
+        Path("/mnt/homedroid/.xau-demo-watcher/.credentials_demo"),
+        Path("/data/data/dev.homedroid/files/home/.xau-demo-watcher/.credentials_demo"),
+    ):
+        if cand.exists():
+            return cand
     return HERE / ".credentials_demo"
 
 
