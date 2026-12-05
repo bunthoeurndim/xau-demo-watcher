@@ -1,0 +1,20 @@
+# Secrets and runtime state -- never commit these.
+.env
+*.credentials
+*credentials*
+.credentials_demo
+demo_state.json
+demo_paper_trades.jsonl
+eurusd_bias_cache.json
+access_point.json
+auto_trades_demo.jsonl
+auto_trades.jsonl
+trader_state_demo.json
+trader_state.json
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+# Local test data dir (when DATA_DIR is left at its default inside the repo)
+data/
