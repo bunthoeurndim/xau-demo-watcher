@@ -37,6 +37,9 @@ Usage:
   python3 main.py [--dry-run] [--once] [--force]
   --dry-run  watcher prints alerts, trader prints would-place; nothing
              is sent to Telegram and no orders are placed.
+  XAU_FORCE_LIVE=1  env: force live mode even when --dry-run is passed.
+             (Homedroid bakes the launch command at deployment creation;
+             the dashboard Start command field does not change it.)
   --once     run one check (plus digest if due) and exit -- for testing
              and for cron-style use.
   --force    run the watcher even outside prime hours (first init).
@@ -213,6 +216,12 @@ def main(argv=None):
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
+    # Homedroid bakes the launch command at deployment creation (proven
+    # 2026-12-08: editing the Start command + two redeploys still
+    # started dry-run). XAU_FORCE_LIVE=1 forces live mode even when
+    # --dry-run is passed, so the mode can be flipped via an env var.
+    if os.environ.get("XAU_FORCE_LIVE") == "1":
+        args.dry_run = False
     STATUS["mode"] = "dry-run" if args.dry_run else "live"
     port = int(os.environ.get("PORT", "3000"))
     data_dir().mkdir(parents=True, exist_ok=True)
