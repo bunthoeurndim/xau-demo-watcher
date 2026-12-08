@@ -70,7 +70,7 @@ import exness_watcher as watcher  # noqa: E402
 import auto_trader as trader  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.0.0-homedroid"
+VERSION = "1.0.1-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
@@ -223,6 +223,10 @@ def main(argv=None):
     if os.environ.get("XAU_FORCE_LIVE") == "1":
         args.dry_run = False
     STATUS["mode"] = "dry-run" if args.dry_run else "live"
+    # Probe (2026-12-08): Homedroid ignores post-creation config edits,
+    # so log whether the env var actually reaches this process.
+    log(f"startup: XAU_FORCE_LIVE present={'XAU_FORCE_LIVE' in os.environ}, "
+        f"dry_run={args.dry_run}")
     port = int(os.environ.get("PORT", "3000"))
     data_dir().mkdir(parents=True, exist_ok=True)
     serve_health(port)
