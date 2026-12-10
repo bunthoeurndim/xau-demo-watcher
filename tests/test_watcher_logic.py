@@ -245,5 +245,118 @@ class TestWatchdogStale(unittest.TestCase):
         self.assertFalse(stale)
 
 
+class TestIntelligentBot(unittest.TestCase):
+    """Intelligent-bot additions: OpenMobius perception (FVG/OB/
+    displacement), trade journal, brain file, sync of the journal."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+        # usd_bias must not hit the network in tests.
+        w.usd_bias = lambda: (0, None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.environ.pop("DATA_DIR", None)
+
+    def test_extractor_finds_fvgs_and_obs_on_real_bars(self):
+        bars = load_hist_bars(600)
+        if bars is None:
+            self.skipTest("historical bars file not available")
+        ind = w.compute_indicators(bars)
+        feats = w.BarFeatures(ind[:-1])
+        self.assertGreater(len(feats.fvgs), 0, "no FVGs on real bars")
+        self.assertGreater(len(feats.obs), 0, "no OBs on real bars")
+        k = len(ind) // 2
+        ctx = feats.context(k, 1)
+        self.assertIsInstance(ctx["fvg"], bool)
+        self.assertIsInstance(ctx["ob"], bool)
+        self.assertIn("disp_atr", ctx)
+        s = w.fmt_context(ctx)
+        self.assertIn("FVG:", s)
+        self.assertIn("OB:", s)
+        self.assertIn("disp:", s)
+
+    def test_setup_entry_journal_and_alert_context(self):
+        # Synthetic setup -> retest -> entry (same shape as the
+        # existing walk); check the journal lines + alert context.
+        import io
+        from contextlib import redirect_stdout
+        closes = [3600.0] * 40
+        closes.append(3620.0)   # breakout close
+        closes.append(3600.5)   # retest touch
+        closes += [3610.0, 3620.0, 3630.0]
+        t0 = w.parse_dt("2026-12-04T12:00:00+07:00")
+        bars, price = [], 3600.0
+        for i, c in enumerate(closes):
+            bars.append({"time": t0 + timedelta(minutes=15 * i),
+                         "open": price, "high": max(price, c) + 1.0,
+                         "low": min(price, c) - 1.0, "close": c})
+            price = c
+        ind = w.compute_indicators(bars)
+        state = {"last_bar": w.fmt_dt(ind[39]["time"]),
+                 "pending": None, "active": None}
+        now = w.parse_dt("2026-12-04T23:30:00+07:00")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            w.advance_state(ind, state, now, "7989720061", True)
+        out = buf.getvalue()
+        self.assertIn("FVG:", out, "no context string in alerts")
+        self.assertIn("disp:", out)
+        jpath = Path(self.tmp.name) / "trade_journal.jsonl"
+        self.assertTrue(jpath.exists(), "no trade journal written")
+        lines = [json.loads(l) for l in jpath.read_text().splitlines()
+                 if l.strip()]
+        types = [e["type"] for e in lines]
+        self.assertIn("setup", types)
+        self.assertIn("entry", types)
+        entry = next(e for e in lines if e["type"] == "entry")
+        ctx = entry["ctx"]
+        self.assertIn("fvg", ctx)
+        self.assertIn("ob", ctx)
+        self.assertIn("disp_atr", ctx)
+        for e in lines:
+            self.assertIn("ts", e, "journal line missing timestamp")
+            self.assertIn("time", e)
+
+    def test_brain_file_loads_and_fails_open(self):
+        m = w.load_bot_memory()
+        self.assertIsInstance(m, dict)
+        self.assertEqual(m.get("version"), "1.0.0")
+        self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
+        # Missing file -> {} (fail-open, no exception).
+        self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
+        # Temporarily rename the real file away -> {}.
+        real = Path(w.HERE) / "bot_memory.json"
+        tmp = real.with_suffix(".json.test-tmp")
+        try:
+            real.rename(tmp)
+            self.assertEqual(w.load_bot_memory(), {})
+        finally:
+            if tmp.exists():
+                tmp.rename(real)
+
+    def test_no_pandas_or_numpy_imports_in_watcher(self):
+        src = Path(w.__file__).read_text()
+        for bad in ("import pandas", "import numpy",
+                    "from pandas", "from numpy"):
+            self.assertNotIn(bad, src, f"watcher imports {bad}")
+
+    def test_sync_includes_journal(self):
+        from sync import build_snapshot
+        p = Path(self.tmp.name)
+        (p / "demo_state.json").write_text(json.dumps(
+            {"last_bar": None, "pending": None, "active": None}))
+        (p / "trade_journal.jsonl").write_text(
+            json.dumps({"type": "setup",
+                        "time": "2026-12-10 20:00:00+07:00",
+                        "side": "LONG", "level": 3790.0, "atr": 9.2,
+                        "ctx": {"fvg": True, "ob": False,
+                                "disp_atr": 1.2}}) + "\n")
+        snap = build_snapshot(p)
+        self.assertIn("trade_journal.jsonl", snap["files"])
+        self.assertNotIn("SECRET", json.dumps(snap))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

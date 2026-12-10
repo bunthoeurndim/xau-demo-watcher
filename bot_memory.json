@@ -1,0 +1,52 @@
+{
+  "filters_tested": [
+    {
+      "backtest": "v14-A",
+      "name": "FVG/OB confluence at retest",
+      "note": "quality up, frequency halved, fails in-sample",
+      "verdict": "rejected"
+    },
+    {
+      "backtest": "v14-B",
+      "name": "displacement >2.0x ATR",
+      "note": "12 trades in 6 months",
+      "verdict": "rejected"
+    },
+    {
+      "backtest": "v14-C",
+      "name": "FVG/OB + displacement",
+      "note": "8 trades in 6 months",
+      "verdict": "rejected"
+    },
+    {
+      "backtest": "v14-D",
+      "name": "CHoCH veto",
+      "note": "no-op, single-trade effect",
+      "verdict": "rejected"
+    }
+  ],
+  "lessons": [
+    "FVG/OB confluence at retest raises per-trade quality (win 57%, PF 2.60) but halves frequency (61 vs 118 trades) and fails in-sample on total R \u2014 REJECTED as a filter (v14-A).",
+    "Displacement over 2.0x ATR on the breakout bar is far too strict \u2014 only 12 trades in 6 months \u2014 REJECTED (v14-B).",
+    "CHoCH veto during the retest window fired 8 times in 6 months and changed one trade \u2014 a no-op \u2014 REJECTED (v14-D).",
+    "The dollar-bias filter keeps the edge (v13 +44.7R vs +21.6R without it). Do NOT drop it.",
+    "Do NOT loosen the retest window or drop the dollar filter to chase frequency \u2014 both destroy the edge in backtest.",
+    "The 'no trade' problem was operational (sparse VM wakes, catch-up too late), not strategic. The phone's 15-min loop is the fix."
+  ],
+  "strategy": {
+    "backtest": "Exness M15 May 16-Nov 16 2026: +51.7R, 118 trades, 48.3% win, PF 1.89, max DD 5.4R.",
+    "live_since": "2026-12-03",
+    "name": "v13",
+    "retest_12_since": "2026-12-10",
+    "retest_window_bars": 12,
+    "rule": "XAUUSD Exness M15. Donchian-30 breakout close; wait up to 12 bars for a pullback touch of the breakout level; enter at that bar's close. Stop 1.0x ATR(14) at the signal bar, target 2.5R, max hold 20 bars. $100 risk/trade. Entries only in prime 18:00-24:00 Asia/Phnom_Penh, Mon-Fri. USD-bias filter: trade only with the dollar trend (EUR/USD daily close vs 10-day MA, prior-day read; longs only when EUR/USD above MA, shorts only when below)."
+  },
+  "updated": "2026-12-10",
+  "version": "1.0.0",
+  "watch_notes": [
+    "Watch for weak retests that reverse immediately \u2014 both live stop-outs (Dec 9, Dec 10) were retests that touched the level then reversed.",
+    "Record whether the retest bar touches an unmitigated FVG or order block \u2014 that is the context that may predict the outcome.",
+    "A breakout bar with a large body (high displacement vs ATR) is an aggressive breakout; most Donchian breakouts are small closes just through the level.",
+    "Do not change the entry rule from this file \u2014 a rule change needs a backtest beating the baseline on both halves plus Naomi's go-ahead."
+  ]
+}

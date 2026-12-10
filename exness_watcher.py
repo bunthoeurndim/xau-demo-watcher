@@ -15,6 +15,13 @@ Feeds the demo auto-trader: state in $DATA_DIR/demo_state.json, log in
 $DATA_DIR/demo_paper_trades.jsonl. Telegram alerts are tagged DEMO and
 sent direct to api.telegram.org (see telegram.py). No Muse helper.
 
+Intelligence (2026-12-10): the watcher also computes the OpenMobius
+FVG / order-block / displacement context for each setup and entry
+(perception only, never a filter), records every setup/entry/exit/block
+in $DATA_DIR/trade_journal.jsonl (the bot's memory, synced to the data
+repo), and reads the brain file bot_memory.json at startup (strategy +
+lessons; fail-open if missing).
+
 Usage:
   exness_watcher.py [--dry-run] [--force] [--digest]
   --dry-run prints alerts instead of sending them.
@@ -179,6 +186,212 @@ def compute_indicators(bars):
             atr = sum(tr[i - 13:i + 1]) / 14.0
         out.append({**b, "upper": upper, "lower": lower, "atr": atr})
     return out
+
+
+# ---------------------------------------------------------------------------
+# Intelligent-bot additions (2026-12-10): OpenMobius perception + memory.
+# Perception only -- NEVER a filter. The entry rule is unchanged (v13,
+# retest-12). The watcher computes the FVG / order-block / displacement
+# context for each setup and entry, logs it, puts it in the Telegram
+# alert, and records it in the trade journal (DATA_DIR/trade_journal.jsonl)
+# so Muse can review it and update the brain file (bot_memory.json).
+# Extractor is a stdlib-only port of the v14 backtest port of OpenMobius
+# scripts/kb_klines.py (find_fvgs, find_order_blocks, displacement =
+# single-candle body / ATR(14); calc_atr already exists here as
+# compute_indicators). Per-bar ATR(14) at formation, so no context
+# decision uses future data. FVG/OB mitigation is judged as of bar k-1.
+# Window is the watcher's ~120 fetched bars (~30h), so only recent
+# zones are visible -- older zones are out of scope here.
+# ---------------------------------------------------------------------------
+
+def find_fvgs(o, h, l, c, atr, min_size_atr=0.2):
+    """3-candle fair value gap. Returns list of dicts: type, top,
+    bottom, formed_at (index of the middle candle, i+1). A FVG is
+    confirmed once bar i+2 closes, i.e. usable from formed_at+1."""
+    out = []
+    n = len(o)
+    for i in range(n - 2):
+        a = atr[i + 1]
+        if a is None:
+            continue
+        min_size = min_size_atr * a
+        if h[i] < l[i + 2]:
+            top, bot = l[i + 2], h[i]
+            if top - bot < min_size:
+                continue
+            out.append({"type": "bullish_fvg", "top": top, "bottom": bot,
+                        "formed_at": i + 1})
+        elif l[i] > h[i + 2]:
+            top, bot = l[i], h[i + 2]
+            if top - bot < min_size:
+                continue
+            out.append({"type": "bearish_fvg", "top": top, "bottom": bot,
+                        "formed_at": i + 1})
+    return out
+
+
+def find_order_blocks(o, h, l, c, atr, disp_mult=1.5):
+    """Order block: last opposite candle + displacement >1.5x ATR over
+    the next 3 bars. Returns list of dicts: type, top, bottom,
+    formed_at (index of the OB candle). Confirmed once bar formed_at+3
+    closes."""
+    out = []
+    n = len(o)
+    for i in range(n - 3):
+        a = atr[i]
+        if a is None:
+            continue
+        thr = disp_mult * a
+        nxt = range(i + 1, i + 4)
+        if not c[i] >= o[i]:  # bearish candle -> bullish OB
+            move = c[i + 3] - o[i]
+            cum_up = sum(max(0.0, c[j] - o[j]) for j in nxt)
+            if move > thr and cum_up > thr:
+                out.append({"type": "bullish_ob", "top": o[i], "bottom": l[i],
+                            "formed_at": i})
+        else:  # bullish candle -> bearish OB
+            move = o[i] - c[i + 3]
+            cum_dn = sum(max(0.0, o[j] - c[j]) for j in nxt)
+            if move > thr and cum_dn > thr:
+                out.append({"type": "bearish_ob", "top": h[i], "bottom": o[i],
+                            "formed_at": i})
+    return out
+
+
+class BarFeatures:
+    """FVG / order-block / displacement context over the watcher's
+    indicator bars (plain dicts with open/high/low/close/atr).
+    Stdlib-only port of the v14 Features class (FVG/OB part)."""
+
+    def __init__(self, bars):
+        self.o = [b["open"] for b in bars]
+        self.h = [b["high"] for b in bars]
+        self.l = [b["low"] for b in bars]
+        self.c = [b["close"] for b in bars]
+        self.atr = [b.get("atr") for b in bars]
+        self.n = len(bars)
+        self.fvgs = find_fvgs(self.o, self.h, self.l, self.c, self.atr)
+        self.obs = find_order_blocks(self.o, self.h, self.l, self.c, self.atr)
+
+    def _range_min_low(self, a, b):
+        if a > b or a >= self.n:
+            return float("inf")
+        return min(self.l[a:min(b, self.n - 1) + 1])
+
+    def _range_max_high(self, a, b):
+        if a > b or a >= self.n:
+            return float("-inf")
+        return max(self.h[a:min(b, self.n - 1) + 1])
+
+    def touches_fvg(self, k, direction):
+        """True if bar k overlaps an unmitigated FVG in the direction.
+        Mitigation judged as of bar k-1."""
+        lo_k, hi_k = self.l[k], self.h[k]
+        want = "bullish_fvg" if direction == 1 else "bearish_fvg"
+        for f in self.fvgs:
+            if f["type"] != want:
+                continue
+            if f["formed_at"] + 1 > k:
+                continue
+            if not (lo_k <= f["top"] and hi_k >= f["bottom"]):
+                continue
+            if direction == 1:
+                if self._range_min_low(f["formed_at"] + 1, k - 1) > f["bottom"]:
+                    return True
+            else:
+                if self._range_max_high(f["formed_at"] + 1, k - 1) < f["top"]:
+                    return True
+        return False
+
+    def touches_ob(self, k, direction):
+        """True if bar k overlaps an active order block in the direction.
+        Active = unmitigated as of bar k-1."""
+        lo_k, hi_k = self.l[k], self.h[k]
+        want = "bullish_ob" if direction == 1 else "bearish_ob"
+        for b in self.obs:
+            if b["type"] != want:
+                continue
+            if b["formed_at"] + 3 > k:
+                continue
+            if not (lo_k <= b["top"] and hi_k >= b["bottom"]):
+                continue
+            if direction == 1:
+                if self._range_min_low(b["formed_at"] + 1, k - 1) > b["bottom"]:
+                    return True
+            else:
+                if self._range_max_high(b["formed_at"] + 1, k - 1) < b["top"]:
+                    return True
+        return False
+
+    def displacement(self, k):
+        """Breakout-bar body as a multiple of ATR(14) (OpenMobius
+        find_displacements: body > 2.0x ATR is a displacement candle).
+        None when the bar has no ATR yet."""
+        a = self.atr[k]
+        if a is None or a == 0:
+            return None
+        return abs(self.c[k] - self.o[k]) / a
+
+    def context(self, k, direction, disp_atr=None):
+        """Context dict for bar k: FVG/OB touch at k, displacement.
+        disp_atr overrides the displacement (used at entry, where the
+        displacement belongs to the earlier breakout bar, stored in
+        the pending state)."""
+        d = disp_atr if disp_atr is not None else self.displacement(k)
+        return {"fvg": self.touches_fvg(k, direction),
+                "ob": self.touches_ob(k, direction),
+                "disp_atr": round(d, 2) if d is not None else None}
+
+
+def fmt_context(ctx):
+    """Compact context string, e.g. 'FVG:yes OB:no disp:1.2x'."""
+    if not ctx:
+        return "FVG:n/a OB:n/a disp:n/a"
+    fvg = ctx.get("fvg")
+    ob = ctx.get("ob")
+    disp = ctx.get("disp_atr")
+    f = "yes" if fvg is True else ("no" if fvg is False else "n/a")
+    o = "yes" if ob is True else ("no" if ob is False else "n/a")
+    d = f"{disp:.1f}x" if isinstance(disp, (int, float)) else "n/a"
+    return f"FVG:{f} OB:{o} disp:{d}"
+
+
+def load_bot_memory(path=None):
+    """Brain file (bot_memory.json, beside this script): strategy +
+    lessons + filters tested + watch notes. Fail-open: a missing or
+    invalid file returns {} and the watcher runs without it."""
+    p = Path(path) if path else HERE / "bot_memory.json"
+    try:
+        with open(p) as f:
+            m = json.load(f)
+        if not isinstance(m, dict):
+            raise ValueError("bot_memory.json is not a JSON object")
+        return m
+    except (OSError, ValueError) as e:
+        print(f"bot_memory unavailable ({e}); running without it",
+              file=sys.stderr)
+        return {}
+
+
+BOT_MEMORY = load_bot_memory()
+
+
+def journal_path():
+    return data_dir() / "trade_journal.jsonl"
+
+
+def log_journal(entry):
+    """Append one JSON line to the trade journal (the bot's memory:
+    every setup, entry, exit and USD-bias block, with FVG/OB/
+    displacement context). Append-only; never rewrites history."""
+    e = dict(entry)
+    e["ts"] = fmt_dt(now_pp())
+    if BOT_MEMORY.get("version"):
+        e["brain"] = BOT_MEMORY["version"]
+    p = journal_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a") as f:
+        f.write(json.dumps(e) + "\n")
 
 
 def send_alert(text, chat_id, dry_run):
@@ -424,7 +637,13 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
         print(f"no new bars since {state['last_bar']}")
         return state, 0
 
-    for row in new_bars:
+    # Perception context (FVG/OB/displacement) over the closed bars.
+    # Built once per run; queries are point-in-time correct (a zone is
+    # only usable once confirmed by bar k, mitigation judged as of k-1).
+    feats = BarFeatures(closed)
+    start_idx = len(closed) - len(new_bars)
+    for j, row in enumerate(new_bars):
+        k = start_idx + j
         t = row["time"]
         if row.get("upper") is None or row.get("atr") is None:
             continue
@@ -463,6 +682,13 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
                            "outcome": outcome, "exit_price": round(exit_price, 2),
                            "net_R": round(net_r, 2), "pnl_usd": pnl,
                            "entry": a["entry"], "entry_time": a["entry_time"]})
+                log_journal({"type": "exit", "time": fmt_dt(t), "side": side,
+                             "outcome": outcome,
+                             "exit_price": round(exit_price, 2),
+                             "net_R": round(net_r, 2), "pnl_usd": pnl,
+                             "entry": a["entry"],
+                             "entry_time": a["entry_time"],
+                             "ctx": a.get("ctx")})
                 state["active"] = None
             state["last_bar"] = fmt_dt(t)
             save_state(state)
@@ -491,6 +717,12 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
                                "side": "LONG" if direction == 1 else "SHORT",
                                "reason": "usd_bias",
                                "entry": round(entry, 2), "level": p["level"]})
+                    ctx = feats.context(k, direction, disp_atr=p.get("disp_atr"))
+                    log_journal({"type": "block", "time": fmt_dt(t),
+                                 "side": "LONG" if direction == 1 else "SHORT",
+                                 "reason": "usd_bias",
+                                 "entry": round(entry, 2), "level": p["level"],
+                                 "ctx": ctx})
                     state["pending"] = None
                     state["last_bar"] = fmt_dt(t)
                     save_state(state)
@@ -499,18 +731,27 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
                 target = entry + direction * TARGET_MULT * stop_dist
                 lots = floor_lots(stop_dist)
                 side = "LONG" if direction == 1 else "SHORT"
+                # Perception only: FVG/OB touch at the retest bar,
+                # displacement from the breakout bar (stored in pending).
+                ctx = feats.context(k, direction, disp_atr=p.get("disp_atr"))
                 state["active"] = {"dir": direction, "entry": round(entry, 2),
                                    "stop": round(stop, 2), "target": round(target, 2),
                                    "stop_dist": round(stop_dist, 2),
-                                   "entry_time": fmt_dt(t), "bars_held": 0}
+                                   "entry_time": fmt_dt(t), "bars_held": 0,
+                                   "ctx": ctx}
                 text = (f"🧪 DEMO {side} XAU/USD @ ${entry:,.2f} — retest confirmed.\n"
                         f"Stop ${stop:,.2f} · Target ${target:,.2f} · Size ~{lots} lots "
-                        f"(${RISK_USD} risk).")
+                        f"(${RISK_USD} risk).\n"
+                        f"Context: {fmt_context(ctx)}")
                 maybe_alert(text, t, chat_id, dry_run, now)
                 log_event({"type": "entry", "time": fmt_dt(t), "side": side,
                            "entry": round(entry, 2), "stop": round(stop, 2),
                            "target": round(target, 2), "lots": lots,
                            "level": p["level"]})
+                log_journal({"type": "entry", "time": fmt_dt(t), "side": side,
+                             "entry": round(entry, 2), "stop": round(stop, 2),
+                             "target": round(target, 2), "lots": lots,
+                             "level": p["level"], "ctx": ctx})
                 state["pending"] = None
             elif touched:
                 log_event({"type": "retest_outside_prime", "time": fmt_dt(t),
@@ -547,14 +788,24 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
             atr = float(row["atr"])
             deadline = t + timedelta(minutes=15 * RETEST_WINDOW)
             side = "LONG" if direction == 1 else "SHORT"
+            # Perception only: displacement of the breakout bar, stored
+            # in pending so the entry can report it (the bar may have
+            # scrolled out of the window by then).
+            ctx = feats.context(k, direction)
             state["pending"] = {"dir": direction, "level": round(level, 2),
                                 "atr": round(atr, 2), "signal_time": fmt_dt(t),
-                                "deadline": fmt_dt(deadline)}
-            text = (f"👀 DEMO breakout: XAU/USD {side} above ${level:,.2f} (M15). "
-                    f"Watching for a retest to ${level:,.2f} within 8 bars.")
+                                "deadline": fmt_dt(deadline),
+                                "disp_atr": ctx["disp_atr"]}
+            text = (f"👀 DEMO breakout: XAU/USD {side} "
+                    f"{'above' if direction == 1 else 'below'} ${level:,.2f} (M15). "
+                    f"Watching for a retest to ${level:,.2f} within {RETEST_WINDOW} bars. "
+                    f"[{fmt_context(ctx)}]")
             maybe_alert(text, t, chat_id, dry_run, now)
             log_event({"type": "setup", "time": fmt_dt(t), "side": side,
                        "level": round(level, 2), "atr": round(atr, 2)})
+            log_journal({"type": "setup", "time": fmt_dt(t), "side": side,
+                         "level": round(level, 2), "atr": round(atr, 2),
+                         "ctx": ctx})
         state["last_bar"] = fmt_dt(t)
         save_state(state)
 
@@ -574,6 +825,14 @@ def main(argv=None):
                              "Runs outside prime hours.")
     args = parser.parse_args(argv)
     now = now_pp()
+
+    if BOT_MEMORY:
+        _st = BOT_MEMORY.get("strategy", {})
+        print(f"brain v{BOT_MEMORY.get('version', '?')} "
+              f"({BOT_MEMORY.get('updated', '?')}): "
+              f"{_st.get('name', '?')} retest-{_st.get('retest_window_bars', '?')} — "
+              f"{len(BOT_MEMORY.get('lessons', []))} lessons, "
+              f"{len(BOT_MEMORY.get('filters_tested', []))} filters tested")
 
     if args.digest:
         state = load_state()

@@ -45,6 +45,10 @@ STATE_FILES = [
     "eurusd_bias_cache.json",
     "trader_state_demo.json",
     "auto_trades_demo.jsonl",
+    # Bot memory: the trade journal (setups/entries/exits/blocks with
+    # FVG/OB/displacement context). Synced so Muse can review it and
+    # update the brain file. Trade data only, no credentials.
+    "trade_journal.jsonl",
 ]
 FORBIDDEN_SUBSTRINGS = ("credential", "token", ".env", "private_key",
                         "api_key")
