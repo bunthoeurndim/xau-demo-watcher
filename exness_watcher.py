@@ -43,7 +43,7 @@ except Exception:  # tzdata missing (Alpine without tzdata)
 TZ_NAME = "Asia/Phnom_Penh"
 RISK_USD = 100
 LOOKBACK = 30
-RETEST_WINDOW = 8
+RETEST_WINDOW = 12
 TARGET_MULT = 2.5
 MAX_BARS = 20
 COST = 0.30
