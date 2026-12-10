@@ -68,6 +68,7 @@ except Exception:
 from exness_client import data_dir  # noqa: E402
 import exness_watcher as watcher  # noqa: E402
 import auto_trader as trader  # noqa: E402
+from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
 VERSION = "1.0.1-homedroid"
@@ -176,6 +177,194 @@ def run_digest(dry_run=False):
     return rc
 
 
+# ---------------------------------------------------------------------------
+# Alive notes (2026-12-10): heartbeat so a quiet prime evening does not
+# look like a dead bot (Naomi: "why so silent", 2026-12-08). The loop
+# sends ONE "Watching tonight" note at the first run inside prime, and
+# ONE "No setups tonight" note at the first run after prime ends IF
+# the evening was fully quiet (zero setups/entries/exits/USD-bias
+# blocks) AND the watcher ran through the end of prime. One per
+# evening each, tracked in $DATA_DIR/alive_notes.json (survives a
+# restart; a missing/corrupt file means "not sent"). Best-effort: a
+# failed Telegram send is retried on the next loop run; dry-run prints
+# without persisting, so testing never consumes a real note. The entry
+# rule, watcher, trader and morning digest are untouched.
+# Prime here is the entry prime: Mon-Fri 18:00-24:00, plus the
+# Tue-Sat 00:00-00:15 tail (which belongs to the previous evening).
+# The quiet note is only sent in the 00:15-02:00 window after prime
+# ends, so a late restart does not send a stale note just before the
+# 08:00 digest (which covers the night).
+# ---------------------------------------------------------------------------
+
+ALIVE_NOTES_FILE = "alive_notes.json"
+QUIET_NOTE_CUTOFF_MINUTES = 120  # only send the quiet note before 02:00
+
+
+def alive_notes_path():
+    return data_dir() / ALIVE_NOTES_FILE
+
+
+def load_alive_notes():
+    """Fail-open: a missing or corrupt file means 'nothing sent yet'."""
+    p = alive_notes_path()
+    try:
+        with open(p) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_alive_notes(notes):
+    p = alive_notes_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(notes, f)
+    os.replace(tmp, p)
+
+
+def evening_date_for(dt):
+    """The prime-evening date dt belongs to, or None if dt is outside
+    prime. The 00:00-00:15 tail belongs to the previous evening."""
+    mins = dt.hour * 60 + dt.minute
+    wd = dt.weekday()  # Mon=0 .. Sun=6
+    if 0 <= wd <= 4 and mins >= 18 * 60:
+        return dt.date()
+    if 1 <= wd <= 5 and mins <= 15:
+        return (dt - timedelta(days=1)).date()
+    return None
+
+
+def is_in_prime(dt):
+    return evening_date_for(dt) is not None
+
+
+def prime_start_text():
+    strat = watcher.BOT_MEMORY.get("strategy", {}) if watcher.BOT_MEMORY else {}
+    name = strat.get("name", "v13")
+    text = f"👀 Watching tonight — {name} retest-{watcher.RETEST_WINDOW}"
+    brain = watcher.BOT_MEMORY.get("version") if watcher.BOT_MEMORY else None
+    if brain:
+        text += f" · brain v{brain}"
+    return text + " · prime 18:00–24:00"
+
+
+def count_evening_events(evening):
+    """Setups/entries/exits/USD-bias blocks logged in the evening
+    window [D 18:00, D+1 00:15]. Missing/corrupt log counts as 0."""
+    start = datetime(evening.year, evening.month, evening.day, 18, 0,
+                     tzinfo=PP)
+    end = start + timedelta(hours=6, minutes=15)
+    n = 0
+    try:
+        for ev in watcher.load_events():
+            if ev.get("type") in ("setup", "entry", "exit", "blocked"):
+                t = ev.get("_t")
+                if t is not None and start <= t <= end:
+                    n += 1
+    except Exception:
+        return 0
+    return n
+
+
+def bars_processed(evening):
+    """M15 bars processed in the evening window [D 18:00, D+1 00:15],
+    from the state's last_bar. None if last_bar is missing,
+    unparseable, or before the evening start."""
+    try:
+        last = watcher.load_state().get("last_bar")
+        if not last:
+            return None
+        last_dt = watcher.parse_dt(last)
+    except Exception:
+        return None
+    start = datetime(evening.year, evening.month, evening.day, 18, 0,
+                     tzinfo=PP)
+    end = start + timedelta(hours=6, minutes=15)
+    if last_dt < start:
+        return None
+    capped = min(last_dt, end)
+    return int((capped - start).total_seconds() // 900) + 1
+
+
+def bot_ran_through_evening(evening):
+    """True if the watcher processed bars through at least 23:45 of
+    the evening -- i.e. it was alive at the end of prime, not dead
+    mid-evening. Guards the quiet note against a misleading 'ran
+    fine' when the bot actually stopped earlier."""
+    try:
+        last = watcher.load_state().get("last_bar")
+        if not last:
+            return False
+        last_dt = watcher.parse_dt(last)
+    except Exception:
+        return False
+    return last_dt >= datetime(evening.year, evening.month, evening.day,
+                               23, 45, tzinfo=PP)
+
+
+def maybe_alive_notes(now, dry_run=False, send_fn=None):
+    """Send the prime-start / end-of-prime quiet notes when due.
+    Called once per loop iteration (after run_check). Returns the text
+    sent (or that would be sent in dry-run), else None. Never raises:
+    any failure is logged and the daemon keeps running. send_fn is a
+    test seam: (text, chat_id=..., dry_run=...) -> bool."""
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "7989720061")
+    send = send_fn or send_telegram
+    try:
+        notes = load_alive_notes()
+        if is_in_prime(now):
+            ev = evening_date_for(now)
+            evs = ev.isoformat()
+            if notes.get("evening") != evs:
+                notes = {"evening": evs, "prime_start_sent": False,
+                         "quiet_sent": False}
+            if not notes.get("prime_start_sent"):
+                text = prime_start_text()
+                ok = send(text, chat_id=chat_id, dry_run=dry_run)
+                if dry_run:
+                    return text
+                if ok:
+                    notes["prime_start_sent"] = True
+                    save_alive_notes(notes)
+                    log(f"alive note sent: {text}")
+                    return text
+                log("alive note send failed (will retry next run)")
+                return None
+            return None
+        # Outside prime: the evening may just have ended. Only consider
+        # the quiet note in the 00:15-02:00 window after prime ends.
+        mins = now.hour * 60 + now.minute
+        if 15 <= mins < QUIET_NOTE_CUTOFF_MINUTES:
+            ev = (now - timedelta(days=1)).date()
+            evs = ev.isoformat()
+            if notes.get("evening") == evs and not notes.get("quiet_sent"):
+                # Resolve the evening (do not re-evaluate) once decided.
+                notes["quiet_sent"] = True
+                if (bot_ran_through_evening(ev)
+                        and count_evening_events(ev) == 0):
+                    n = bars_processed(ev)
+                    text = ("🌙 No setups tonight — bot ran fine"
+                            + (f", processed {n} bars." if n else "."))
+                    ok = send(text, chat_id=chat_id, dry_run=dry_run)
+                    if dry_run:
+                        return text
+                    if ok:
+                        save_alive_notes(notes)
+                        log(f"alive note sent: {text}")
+                        return text
+                    # Send failed: un-resolve so the next run retries.
+                    notes["quiet_sent"] = False
+                    log("alive note send failed (will retry next run)")
+                    return None
+                save_alive_notes(notes)
+        return None
+    except Exception as e:
+        log(f"alive notes failed (non-fatal): {type(e).__name__}: {e}")
+        return None
+
+
 def next_quarter_hour(now):
     """Next M15 boundary after now (Phnom Penh time)."""
     nxt = now.replace(second=0, microsecond=0) + timedelta(minutes=15)
@@ -247,6 +436,7 @@ def main(argv=None):
         if digest_due(now):
             run_digest(dry_run=args.dry_run)
         run_check(dry_run=args.dry_run, force=args.force)
+        maybe_alive_notes(datetime.now(tz=PP), dry_run=args.dry_run)
         if args.once:
             break
         nxt = next_quarter_hour(datetime.now(tz=PP))

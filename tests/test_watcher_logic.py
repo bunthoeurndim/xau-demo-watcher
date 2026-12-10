@@ -34,6 +34,7 @@ GOAL = Path("/home/hatch/workspace/goals/xau-usd-trading-bot")
 
 import exness_watcher as w  # noqa: E402
 import watchdog as wd  # noqa: E402
+import main as daemon  # noqa: E402
 from sync import build_snapshot  # noqa: E402
 
 
@@ -356,6 +357,198 @@ class TestIntelligentBot(unittest.TestCase):
         snap = build_snapshot(p)
         self.assertIn("trade_journal.jsonl", snap["files"])
         self.assertNotIn("SECRET", json.dumps(snap))
+
+
+class TestAliveNotes(unittest.TestCase):
+    """Alive-note heartbeat: prime-start note once per evening, and
+    one end-of-prime quiet note only on a fully quiet night that the
+    bot ran through. State lives in DATA_DIR/alive_notes.json."""
+
+    # Monday 2026-12-07 is the prime evening; Tuesday 2026-12-08
+    # 00:30 is the first loop run after it ends.
+    MON = datetime(2026, 12, 7, 18, 0, tzinfo=w.PP)
+    TUE_0030 = datetime(2026, 12, 8, 0, 30, tzinfo=w.PP)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+        self.sent = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.environ.pop("DATA_DIR", None)
+
+    def rec(self, text, chat_id=None, dry_run=False):
+        self.sent.append(text)
+        return True
+
+    def write_state(self, last_bar):
+        p = Path(self.tmp.name) / "demo_state.json"
+        p.write_text(json.dumps({"last_bar": last_bar, "pending": None,
+                                 "active": None}))
+
+    def write_log(self, events):
+        p = Path(self.tmp.name) / "demo_paper_trades.jsonl"
+        p.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    def prime_start(self, when=None):
+        return daemon.maybe_alive_notes(
+            when or self.MON, dry_run=False, send_fn=self.rec)
+
+    def test_evening_date_for_prime_window(self):
+        f = daemon.evening_date_for
+        self.assertEqual(f(datetime(2026, 12, 7, 18, 0, tzinfo=w.PP)),
+                         datetime(2026, 12, 7).date())
+        self.assertEqual(f(datetime(2026, 12, 7, 23, 59, tzinfo=w.PP)),
+                         datetime(2026, 12, 7).date())
+        # Tue 00:00-00:15 tail belongs to Monday's evening.
+        self.assertEqual(f(datetime(2026, 12, 8, 0, 0, tzinfo=w.PP)),
+                         datetime(2026, 12, 7).date())
+        self.assertEqual(f(datetime(2026, 12, 8, 0, 15, tzinfo=w.PP)),
+                         datetime(2026, 12, 7).date())
+        self.assertIsNone(f(datetime(2026, 12, 8, 0, 16, tzinfo=w.PP)))
+        self.assertIsNone(f(datetime(2026, 12, 7, 17, 59, tzinfo=w.PP)))
+        # Monday 00:00 is not a tail (Sunday has no prime).
+        self.assertIsNone(f(datetime(2026, 12, 7, 0, 30, tzinfo=w.PP)))
+        # Sunday has no prime.
+        self.assertIsNone(f(datetime(2026, 12, 13, 18, 0, tzinfo=w.PP)))
+        # Saturday 00:00 tail belongs to Friday's evening.
+        self.assertEqual(f(datetime(2026, 12, 12, 0, 0, tzinfo=w.PP)),
+                         datetime(2026, 12, 11).date())
+
+    def test_prime_start_fires_once_and_survives_restart(self):
+        text = self.prime_start()
+        self.assertIsNotNone(text)
+        self.assertIn("Watching tonight", text)
+        self.assertIn("v13", text)
+        self.assertIn("retest-12", text)
+        self.assertIn("brain v1.0.0", text)
+        self.assertIn("prime 18:00", text)
+        self.assertEqual(len(self.sent), 1)
+        notes = json.loads((Path(self.tmp.name)
+                            / "alive_notes.json").read_text())
+        self.assertEqual(notes["evening"], "2026-12-07")
+        self.assertTrue(notes["prime_start_sent"])
+        # Later prime runs, the tail, and a "restart" (same DATA_DIR,
+        # state re-read from disk) must not resend.
+        self.assertIsNone(self.prime_start(
+            datetime(2026, 12, 7, 18, 15, tzinfo=w.PP)))
+        self.assertIsNone(self.prime_start(
+            datetime(2026, 12, 8, 0, 0, tzinfo=w.PP)))
+        self.assertIsNone(self.prime_start(
+            datetime(2026, 12, 7, 18, 30, tzinfo=w.PP)))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_quiet_note_on_quiet_night(self):
+        self.prime_start()
+        self.write_state("2026-12-08 00:15:00+07:00")
+        self.write_log([])  # no events at all
+        text = daemon.maybe_alive_notes(self.TUE_0030, dry_run=False,
+                                        send_fn=self.rec)
+        self.assertIsNotNone(text)
+        self.assertIn("No setups tonight", text)
+        self.assertIn("ran fine", text)
+        self.assertIn("processed 26 bars", text)
+        self.assertEqual(len(self.sent), 2)
+        # Second run after prime must not resend.
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 8, 0, 45, tzinfo=w.PP), dry_run=False,
+            send_fn=self.rec))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_quiet_note_skipped_when_night_had_setup(self):
+        self.prime_start()
+        self.write_state("2026-12-08 00:15:00+07:00")
+        self.write_log([{"type": "setup", "time": "2026-12-07 20:00:00+07:00",
+                         "side": "LONG", "level": 3790.0, "atr": 9.2}])
+        self.assertIsNone(daemon.maybe_alive_notes(
+            self.TUE_0030, dry_run=False, send_fn=self.rec))
+        self.assertEqual(len(self.sent), 1)  # only the prime-start note
+        # Resolved: must not send on later runs either.
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 8, 0, 45, tzinfo=w.PP), dry_run=False,
+            send_fn=self.rec))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_quiet_note_skipped_when_bot_died_mid_evening(self):
+        self.prime_start()
+        # Last bar 19:45 -- the bot stopped mid-evening, so "ran fine"
+        # would be misleading even though no events were logged.
+        self.write_state("2026-12-07 19:45:00+07:00")
+        self.write_log([])
+        self.assertIsNone(daemon.maybe_alive_notes(
+            self.TUE_0030, dry_run=False, send_fn=self.rec))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_corrupt_state_file_fails_open(self):
+        (Path(self.tmp.name) / "alive_notes.json").write_text("{not json")
+        text = self.prime_start()
+        self.assertIsNotNone(text)
+        self.assertIn("Watching tonight", text)
+        notes = json.loads((Path(self.tmp.name)
+                            / "alive_notes.json").read_text())
+        self.assertTrue(notes["prime_start_sent"])
+
+    def test_dry_run_does_not_persist(self):
+        text = daemon.maybe_alive_notes(self.MON, dry_run=True,
+                                        send_fn=self.rec)
+        self.assertIsNotNone(text)
+        self.assertFalse((Path(self.tmp.name)
+                          / "alive_notes.json").exists(),
+                         "dry-run must not consume the note")
+        # A real run afterwards still sends and persists.
+        text2 = self.prime_start()
+        self.assertIsNotNone(text2)
+        self.assertTrue((Path(self.tmp.name)
+                         / "alive_notes.json").exists())
+
+    def test_send_failure_retries_next_run(self):
+        def fail(text, chat_id=None, dry_run=False):
+            return False
+        self.assertIsNone(daemon.maybe_alive_notes(
+            self.MON, dry_run=False, send_fn=fail))
+        self.assertFalse((Path(self.tmp.name)
+                          / "alive_notes.json").exists())
+        # Next run with a working sender sends and persists.
+        self.assertIsNotNone(self.prime_start(
+            datetime(2026, 12, 7, 18, 15, tzinfo=w.PP)))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_no_note_outside_prime_or_sunday(self):
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 7, 12, 0, tzinfo=w.PP), dry_run=False,
+            send_fn=self.rec))
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 13, 18, 0, tzinfo=w.PP), dry_run=False,
+            send_fn=self.rec))
+        # Monday 00:30 after a Sunday (no prime evening) -> no note.
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 14, 0, 30, tzinfo=w.PP), dry_run=False,
+            send_fn=self.rec))
+        self.assertEqual(len(self.sent), 0)
+
+    def test_bars_processed_and_event_count(self):
+        ev = datetime(2026, 12, 7).date()
+        self.write_state("2026-12-08 00:15:00+07:00")
+        self.assertEqual(daemon.bars_processed(ev), 26)
+        self.write_state("2026-12-07 23:45:00+07:00")
+        self.assertEqual(daemon.bars_processed(ev), 24)
+        self.write_state(None)
+        self.assertIsNone(daemon.bars_processed(ev))
+        self.write_log([
+            {"type": "setup", "time": "2026-12-07 20:00:00+07:00",
+             "side": "LONG", "level": 3790.0, "atr": 9.2},
+            {"type": "blocked", "time": "2026-12-07 21:00:00+07:00",
+             "side": "SHORT", "reason": "usd_bias", "entry": 3795.0,
+             "level": 3790.0},
+            # Outside the evening window: must not count.
+            {"type": "setup", "time": "2026-12-07 17:00:00+07:00",
+             "side": "LONG", "level": 3790.0, "atr": 9.2},
+            # Not a setup/entry/exit/block: must not count.
+            {"type": "retest_expired", "time": "2026-12-07 22:00:00+07:00",
+             "side": "LONG", "level": 3790.0},
+        ])
+        self.assertEqual(daemon.count_evening_events(ev), 2)
 
 
 if __name__ == "__main__":
