@@ -551,5 +551,129 @@ class TestAliveNotes(unittest.TestCase):
         self.assertEqual(daemon.count_evening_events(ev), 2)
 
 
+class TestCandleSaving(unittest.TestCase):
+    """Live candle saving: append-only JSONL of new closed bars,
+    deduped by bar time, forming bar saved only once closed, never
+    crashing the watcher; the file is synced to the data repo."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.environ.pop("DATA_DIR", None)
+
+    def _bars(self, n, start="2026-12-04T18:00:00+07:00", price=3600.0):
+        t0 = w.parse_dt(start)
+        return [{"time": t0 + timedelta(minutes=15 * i),
+                 "open": price, "high": price + 1.0,
+                 "low": price - 1.0, "close": price + 0.5,
+                 "volume": 100.0 + i} for i in range(n)]
+
+    def _read_saved(self):
+        p = Path(self.tmp.name) / "xauusd_m15_candles.jsonl"
+        if not p.exists():
+            return []
+        out = []
+        for line in p.read_text().splitlines():
+            if not line.strip():
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+        return out
+
+    def test_overlapping_fetches_append_only_new_bars(self):
+        run1 = self._bars(120)
+        # Last bar still forming: 119 closed bars appended.
+        self.assertEqual(w.save_candles(run1), 119)
+        saved = self._read_saved()
+        self.assertEqual(len(saved), 119)
+        # Second run fetches the same window shifted by one bar.
+        run2 = self._bars(120, start="2026-12-04T18:15:00+07:00")
+        self.assertEqual(w.save_candles(run2), 1)  # only the new bar
+        saved = self._read_saved()
+        self.assertEqual(len(saved), 120)
+        times = [s["time"] for s in saved]
+        self.assertEqual(len(set(times)), 120, "duplicate bar times saved")
+        # Every line parses and fields match the fetched bars.
+        self.assertEqual(saved[-1]["close"], 3600.5)
+        self.assertEqual(saved[-1]["volume"], 100.0 + 118)
+        for s in saved:
+            for k in ("open", "high", "low", "close", "volume"):
+                self.assertIsInstance(s[k], float, f"{k} not a float")
+
+    def test_forming_bar_saved_once_closed(self):
+        run1 = self._bars(5)
+        w.save_candles(run1)
+        saved = self._read_saved()
+        self.assertEqual(len(saved), 4)
+        self.assertNotIn(w.fmt_dt(run1[-1]["time"]),
+                         [s["time"] for s in saved])
+        # Next fetch includes the old forming bar as closed.
+        run2 = self._bars(6)
+        self.assertEqual(w.save_candles(run2), 1)
+        saved = self._read_saved()
+        self.assertEqual(len(saved), 5)
+        self.assertIn(w.fmt_dt(run1[-1]["time"]),
+                      [s["time"] for s in saved])
+
+    def test_missing_file_starts_cleanly(self):
+        p = Path(self.tmp.name) / "xauusd_m15_candles.jsonl"
+        self.assertFalse(p.exists())
+        self.assertEqual(w.save_candles(self._bars(10)), 9)
+        self.assertEqual(len(self._read_saved()), 9)
+
+    def test_corrupt_last_line_does_not_crash_or_duplicate(self):
+        w.save_candles(self._bars(10))  # saves 9 (t0..t8)
+        p = Path(self.tmp.name) / "xauusd_m15_candles.jsonl"
+        with open(p, "a") as f:
+            f.write("{corrupt json line\n")
+        # Next fetch overlaps the saved window; must not crash and
+        # must not re-append the already-saved bars.
+        n = w.save_candles(self._bars(11))  # t0..t10, closed t0..t9
+        self.assertEqual(n, 1)  # only t9 is new
+        saved = self._read_saved()  # skips the corrupt line
+        self.assertEqual(len(saved), 10)
+        times = [s["time"] for s in saved]
+        self.assertEqual(len(set(times)), 10)
+
+    def test_corrupt_whole_file_starts_fresh(self):
+        p = Path(self.tmp.name) / "xauusd_m15_candles.jsonl"
+        p.write_text("{bad\n{also bad\n")
+        self.assertEqual(w.save_candles(self._bars(5)), 4)
+        self.assertEqual(len(self._read_saved()), 4)
+
+    def test_main_hook_saves_candles_on_fetch(self):
+        # End-to-end of the hook: main() fetches (mocked, no network)
+        # and the candles file gets the closed bars.
+        bars = self._bars(120)
+        orig_fetch = w.fetch_candles
+        w.fetch_candles = lambda: bars
+        try:
+            rc = w.main(["--chat-id", "7989720061", "--dry-run", "--force"])
+        finally:
+            w.fetch_candles = orig_fetch
+        self.assertEqual(rc, 0)
+        saved = self._read_saved()
+        self.assertEqual(len(saved), 119,
+                         "main() did not save fetched bars")
+
+    def test_sync_includes_candles(self):
+        from sync import build_snapshot
+        p = Path(self.tmp.name)
+        (p / "demo_state.json").write_text(json.dumps(
+            {"last_bar": None, "pending": None, "active": None}))
+        (p / "xauusd_m15_candles.jsonl").write_text(
+            json.dumps({"time": "2026-12-10 20:00:00+07:00",
+                        "open": 3790.0, "high": 3792.0, "low": 3788.0,
+                        "close": 3791.0, "volume": 1234.0}) + "\n")
+        snap = build_snapshot(p)
+        self.assertIn("xauusd_m15_candles.jsonl", snap["files"])
+        self.assertNotIn("SECRET", json.dumps(snap))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -156,6 +156,7 @@ def fetch_candles():
             "time": parse_dt(b["time"]),
             "open": float(b["open"]), "high": float(b["high"]),
             "low": float(b["low"]), "close": float(b["close"]),
+            "volume": float(b["volume"]) if b.get("volume") is not None else 0.0,
         })
     out.sort(key=lambda b: b["time"])
     return out
@@ -392,6 +393,97 @@ def log_journal(entry):
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a") as f:
         f.write(json.dumps(e) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Live candle saving (2026-12-10): the watcher used to fetch ~120 M15
+# bars per run, use them in memory, and discard them. Now every fetched
+# bar is also appended to $DATA_DIR/xauusd_m15_candles.jsonl (append-only
+# JSONL), so the live feed accumulates into a dataset for future
+# analysis (re-running backtests on the exact live feed, longer FVG/OB
+# windows). Passive side-effect of the fetch -- never a trading
+# decision, and never crashes the watcher.
+# ---------------------------------------------------------------------------
+
+def candles_path():
+    return data_dir() / "xauusd_m15_candles.jsonl"
+
+
+def _last_saved_bar_time(path):
+    """Latest bar time already in the candles file, or None. Reads
+    only the file tail (the file grows ~96 bars/day); if the tail is
+    corrupt, falls back to a full scan for the max valid time.
+    Returns None when the file has no valid bar lines."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size == 0:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 2048))
+            tail = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = [ln for ln in tail.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        try:
+            return parse_dt(json.loads(ln)["time"])
+        except (ValueError, KeyError, TypeError):
+            continue
+    # Tail unreadable: full scan for the max valid bar time.
+    try:
+        best = None
+        with open(path) as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    t = parse_dt(json.loads(ln)["time"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if best is None or t > best:
+                    best = t
+        return best
+    except OSError:
+        return None
+
+
+def save_candles(bars):
+    """Append new CLOSED bars to the live candles dataset. Only bars
+    newer than the last saved bar time are appended, so overlapping
+    fetches never duplicate. The last fetched bar is still forming,
+    so it is NOT saved here -- it is appended on the next run, once
+    closed, with its final values (same convention as advance_state's
+    `closed = ind_bars[:-1]`). Returns the number of bars appended
+    (0 when there is nothing new or on any failure)."""
+    try:
+        if not bars:
+            return 0
+        closed = bars[:-1]  # last bar is still forming
+        if not closed:
+            return 0
+        p = candles_path()
+        last = _last_saved_bar_time(p)
+        new = [b for b in closed if last is None or b["time"] > last]
+        if not new:
+            return 0
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a") as f:
+            for b in new:
+                f.write(json.dumps({
+                    "time": fmt_dt(b["time"]),
+                    "open": b["open"], "high": b["high"],
+                    "low": b["low"], "close": b["close"],
+                    "volume": b.get("volume", 0.0),
+                }) + "\n")
+        return len(new)
+    except Exception as e:
+        print(f"candle save failed (non-fatal): {type(e).__name__}: {e}",
+              file=sys.stderr)
+        return 0
 
 
 def send_alert(text, chat_id, dry_run):
@@ -856,6 +948,7 @@ def main(argv=None):
         # down, feed error -- the daemon logs it and keeps running.
         print(f"watcher: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
+    save_candles(bars)  # passive: append new closed bars to the dataset
     ind = compute_indicators(bars)
     state = load_state()
     advance_state(ind, state, now, args.chat_id, args.dry_run)

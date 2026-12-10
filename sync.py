@@ -49,6 +49,10 @@ STATE_FILES = [
     # FVG/OB/displacement context). Synced so Muse can review it and
     # update the brain file. Trade data only, no credentials.
     "trade_journal.jsonl",
+    # Live candles: the fetched XAUUSD M15 bars, appended as they
+    # arrive (see exness_watcher.save_candles). The growing live
+    # dataset for future analysis. OHLCV only, no credentials.
+    "xauusd_m15_candles.jsonl",
 ]
 FORBIDDEN_SUBSTRINGS = ("credential", "token", ".env", "private_key",
                         "api_key")
