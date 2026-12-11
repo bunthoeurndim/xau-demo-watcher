@@ -766,9 +766,14 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
                 pnl = round(net_r * RISK_USD)
                 side = "LONG" if direction == 1 else "SHORT"
                 icon = "🎯" if outcome == "target" else ("🛑" if outcome == "stop" else "⏱️")
-                text = (f"{icon} DEMO {side} closed: {outcome.upper()} @ ${exit_price:,.2f} — "
-                        f"{net_r:+.2f}R ({pnl:+d}$). Entry ${a['entry']:,.2f}, "
-                        f"{a['bars_held']} bars held.")
+                reason = {"target": "target hit", "stop": "stop hit",
+                          "timeout": "time up (max hold)"}[outcome]
+                text = (f"{icon} EXIT — {side} closed (DEMO)\n"
+                        f"Reason: {reason} on the {t:%H:%M} candle\n"
+                        f"Exit price: ${exit_price:,.2f} · "
+                        f"entry was ${a['entry']:,.2f}\n"
+                        f"Result: {net_r:+.2f}R ({pnl:+d}$) · "
+                        f"{a['bars_held']} candles held.")
                 maybe_alert(text, t, chat_id, dry_run, now)
                 log_event({"type": "exit", "time": fmt_dt(t), "side": side,
                            "outcome": outcome, "exit_price": round(exit_price, 2),
@@ -790,6 +795,9 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
         if state.get("pending"):
             p = state["pending"]
             direction = p["dir"]
+            # Candle position in the retest window (1 = first candle
+            # after the breakout), for chart-comparable alerts.
+            candle_no = int((t - parse_dt(p["signal_time"])).total_seconds() // 900)
             touched = (row["low"] <= p["level"]) if direction == 1 else (row["high"] >= p["level"])
             expired = t > parse_dt(p["deadline"])
             if touched and in_prime:
@@ -799,6 +807,13 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
                     log_event({"type": "stop_too_small", "time": fmt_dt(t),
                                "side": "LONG" if direction == 1 else "SHORT",
                                "level": p["level"], "atr": stop_dist})
+                    maybe_alert(
+                        f"⛔ NO TRADE — {'LONG' if direction == 1 else 'SHORT'} "
+                        f"skipped (DEMO)\n"
+                        f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+                        f"(candle {candle_no} of {RETEST_WINDOW})\n"
+                        f"Reason: stop too small (ATR ${stop_dist:,.2f} < $2).",
+                        t, chat_id, dry_run, now)
                     state["pending"] = None
                     state["last_bar"] = fmt_dt(t)
                     save_state(state)
@@ -815,6 +830,14 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
                                  "reason": "usd_bias",
                                  "entry": round(entry, 2), "level": p["level"],
                                  "ctx": ctx})
+                    maybe_alert(
+                        f"⛔ NO TRADE — {'LONG' if direction == 1 else 'SHORT'} "
+                        f"blocked (DEMO)\n"
+                        f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+                        f"(candle {candle_no} of {RETEST_WINDOW})\n"
+                        f"Reason: dollar filter — dollar "
+                        f"{'strengthening, longs off' if direction == 1 else 'weakening, shorts off'} today.",
+                        t, chat_id, dry_run, now)
                     state["pending"] = None
                     state["last_bar"] = fmt_dt(t)
                     save_state(state)
@@ -831,9 +854,13 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
                                    "stop_dist": round(stop_dist, 2),
                                    "entry_time": fmt_dt(t), "bars_held": 0,
                                    "ctx": ctx}
-                text = (f"🧪 DEMO {side} XAU/USD @ ${entry:,.2f} — retest confirmed.\n"
-                        f"Stop ${stop:,.2f} · Target ${target:,.2f} · Size ~{lots} lots "
-                        f"(${RISK_USD} risk).\n"
+                text = (f"🧪 ENTRY — {side} (DEMO)\n"
+                        f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+                        f"(candle {candle_no} of {RETEST_WINDOW})\n"
+                        f"Entry price: ${entry:,.2f} (that candle's close)\n"
+                        f"Stop ${stop:,.2f} · Target ${target:,.2f} · "
+                        f"Size ~{lots} lots (${RISK_USD} risk)\n"
+                        f"Max hold {MAX_BARS} candles\n"
                         f"Context: {fmt_context(ctx)}")
                 maybe_alert(text, t, chat_id, dry_run, now)
                 log_event({"type": "entry", "time": fmt_dt(t), "side": side,
@@ -849,12 +876,40 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
                 log_event({"type": "retest_outside_prime", "time": fmt_dt(t),
                            "side": "LONG" if direction == 1 else "SHORT",
                            "level": p["level"]})
+                maybe_alert(
+                    f"⌛ NO TRADE — {'LONG' if direction == 1 else 'SHORT'} "
+                    f"touched outside prime (DEMO)\n"
+                    f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+                    f"(candle {candle_no} of {RETEST_WINDOW}), "
+                    f"outside 18:00–24:00. No trade.",
+                    t, chat_id, dry_run, now)
                 state["pending"] = None
             elif expired:
                 log_event({"type": "retest_expired", "time": fmt_dt(t),
                            "side": "LONG" if direction == 1 else "SHORT",
                            "level": p["level"]})
+                maybe_alert(
+                    f"⌛ NO TRADE — {'LONG' if direction == 1 else 'SHORT'} "
+                    f"expired (DEMO)\n"
+                    f"Price never touched ${p['level']:,.2f} in "
+                    f"{RETEST_WINDOW} candles "
+                    f"({parse_dt(p['signal_time']):%H:%M} → "
+                    f"{parse_dt(p['deadline']):%H:%M}).",
+                    t, chat_id, dry_run, now)
                 state["pending"] = None
+            elif candle_no == RETEST_WINDOW // 2:
+                # Still waiting at the mid-window candle: one progress
+                # note so the pending setup can be followed on the chart.
+                close = float(row["close"])
+                dist = abs(close - p["level"])
+                maybe_alert(
+                    f"⏳ STILL WAITING — {'LONG' if direction == 1 else 'SHORT'} "
+                    f"(DEMO)\n"
+                    f"Candle {candle_no} of {RETEST_WINDOW} · deadline "
+                    f"{parse_dt(p['deadline']):%H:%M}\n"
+                    f"Waiting price ${p['level']:,.2f} · price now "
+                    f"${close:,.2f} (${dist:,.2f} away).",
+                    t, chat_id, dry_run, now)
             state["last_bar"] = fmt_dt(t)
             save_state(state)
             continue
@@ -888,10 +943,25 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
                                 "atr": round(atr, 2), "signal_time": fmt_dt(t),
                                 "deadline": fmt_dt(deadline),
                                 "disp_atr": ctx["disp_atr"]}
-            text = (f"👀 DEMO breakout: XAU/USD {side} "
-                    f"{'above' if direction == 1 else 'below'} ${level:,.2f} (M15). "
-                    f"Watching for a retest to ${level:,.2f} within {RETEST_WINDOW} bars. "
-                    f"[{fmt_context(ctx)}]")
+            bias, _binfo = usd_bias()
+            if bias == 0:
+                bias_line = "Dollar filter: no read (fail-open)."
+            elif bias == direction:
+                bias_line = (f"Dollar filter today: "
+                             f"{'longs' if direction == 1 else 'shorts'} allowed.")
+            else:
+                bias_line = (f"Dollar filter today: "
+                             f"{'shorts' if direction == 1 else 'longs'} only — "
+                             f"this {side.lower()} will be blocked if it touches.")
+            text = (f"👀 BREAKOUT — {side} (DEMO)\n"
+                    f"Breakout candle: {t:%H:%M} (M15 close "
+                    f"{'above' if direction == 1 else 'below'} the level)\n"
+                    f"Waiting price: ${level:,.2f} "
+                    f"({'highest high' if direction == 1 else 'lowest low'} "
+                    f"of last 30 candles) — price must come back and touch it\n"
+                    f"Candle 0 of {RETEST_WINDOW} · deadline candle {deadline:%H:%M}\n"
+                    f"{bias_line}\n"
+                    f"Context: {fmt_context(ctx)}")
             maybe_alert(text, t, chat_id, dry_run, now)
             log_event({"type": "setup", "time": fmt_dt(t), "side": side,
                        "level": round(level, 2), "atr": round(atr, 2)})

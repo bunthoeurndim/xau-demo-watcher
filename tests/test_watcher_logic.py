@@ -180,6 +180,64 @@ class TestStateMachine(unittest.TestCase):
         w.advance_state(ind, state, now, "7989720061", True)
         self.assertIsNone(state.get("active"))
 
+    def test_blocked_setup_alerts_no_trade(self):
+        # Dollar filter blocks a LONG touch: the resolution must be
+        # announced (not silent), with the candle position.
+        import io
+        from contextlib import redirect_stdout
+        w.usd_bias = lambda: (-1, None)  # shorts only
+        closes = [3600.0] * 40 + [3620.0, 3600.5, 3610.0]
+        t0 = w.parse_dt("2026-12-04T12:00:00+07:00")
+        bars, price = [], 3600.0
+        for i, c in enumerate(closes):
+            bars.append({"time": t0 + timedelta(minutes=15 * i),
+                         "open": price, "high": max(price, c) + 1.0,
+                         "low": min(price, c) - 1.0, "close": c})
+            price = c
+        ind = w.compute_indicators(bars)
+        state = {"last_bar": w.fmt_dt(ind[39]["time"]),
+                 "pending": None, "active": None}
+        now = w.parse_dt("2026-12-04T23:30:00+07:00")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            w.advance_state(ind, state, now, "7989720061", True)
+        out = buf.getvalue()
+        self.assertIn("BREAKOUT", out)
+        self.assertIn("Waiting price", out)
+        self.assertIn("NO TRADE", out)
+        self.assertIn("blocked", out)
+        self.assertIn("candle 1 of 12", out)
+        self.assertNotIn("ENTRY", out)
+        self.assertIsNone(state.get("active"))
+        self.assertIsNone(state.get("pending"))
+
+    def test_expired_setup_alerts_and_progress_note(self):
+        # Price never comes back: one mid-window progress note, then
+        # an expiry announcement. Neither may be silent.
+        import io
+        from contextlib import redirect_stdout
+        closes = [3600.0] * 40 + [3620.0] + [3630.0] * 14
+        t0 = w.parse_dt("2026-12-04T12:00:00+07:00")
+        bars, price = [], 3600.0
+        for i, c in enumerate(closes):
+            bars.append({"time": t0 + timedelta(minutes=15 * i),
+                         "open": price, "high": max(price, c) + 1.0,
+                         "low": min(price, c) - 1.0, "close": c})
+            price = c
+        ind = w.compute_indicators(bars)
+        state = {"last_bar": w.fmt_dt(ind[39]["time"]),
+                 "pending": None, "active": None}
+        now = w.parse_dt("2026-12-05T02:00:00+07:00")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            w.advance_state(ind, state, now, "7989720061", True)
+        out = buf.getvalue()
+        self.assertIn("STILL WAITING", out)
+        self.assertIn("Candle 6 of 12", out)
+        self.assertIn("expired", out)
+        self.assertNotIn("ENTRY", out)
+        self.assertIsNone(state.get("pending"))
+
 
 class TestDemoGuard(unittest.TestCase):
     def test_non_demo_config_refused_before_credentials(self):
