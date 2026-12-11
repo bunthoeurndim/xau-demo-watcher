@@ -3,14 +3,19 @@
 
 Stdlib-only port of the VM watcher -- no pandas, so the phone build
 stays light. Rule logic is IDENTICAL to the original:
-  Donchian 30-bar breakout close, wait up to 8 bars for a pullback to the
-  breakout level, enter at that bar's close. Stop 1.0x ATR(14), target
-  2.5x stop, max 20 bars. $100 risk/trade. Entry only in prime hours
-  (18:00-23:00 Asia/Phnom_Penh). Lots floored (never rounded up).
-  v13 USD-bias filter: entries only WITH the dollar trend (EUR/USD daily
-  close vs 10-day MA, prior-day read from the demo account's Exness
-  EURUSD D1 feed; longs only when EUR/USD above its MA, shorts only
-  when below). Blocked entries are logged, no Telegram alert.
+  Donchian 30-bar breakout close, wait up to 12 bars for a pullback to
+  the breakout level, enter at that bar's close. Stop 1.0x ATR(14),
+  target 2.5x stop, max 20 bars. $100 risk/trade. Lots floored (never
+  rounded up).
+  v13 USD-bias filter: entries only WITH the dollar trend (EUR/USD
+  daily close vs 10-day MA, prior-day read from the demo account's
+  Exness EURUSD D1 feed; longs only when EUR/USD above its MA, shorts
+  only when below). Blocked entries are logged and alerted.
+  Two parallel strategies (2026-12-11): PRIME entries 18:00-24:00
+  Asia/Phnom_Penh (original rule, unchanged, the gate strategy) and
+  ASIA entries 07:00-16:00 (same rule, separate tracking, experiment
+  that must prove itself). Prime claims breakouts first; one shared
+  position slot; every alert/log/journal event is strategy-tagged.
 Feeds the demo auto-trader: state in $DATA_DIR/demo_state.json, log in
 $DATA_DIR/demo_paper_trades.jsonl. Telegram alerts are tagged DEMO and
 sent direct to api.telegram.org (see telegram.py). No Muse helper.
@@ -56,6 +61,25 @@ MAX_BARS = 20
 COST = 0.30
 USD_MA = 10
 DEMO_ACCOUNT_ID = "30000281018"
+
+# Two parallel strategies, same v13 rule, different entry sessions
+# (2026-12-11, Naomi approved): PRIME is the original rule, behavior
+# unchanged, and remains the real-money gate strategy. ASIA runs the
+# identical rule in Asia hours for more trades, tracked separately --
+# an experiment that must prove itself (backtest +39.6R/150 trades
+# but out-of-sample ~breakeven; see bot_memory.json). Prime claims a
+# breakout first whenever its retest window can reach prime; Asia
+# only claims breakouts Prime did not. One shared position slot and
+# combined daily caps across both (caps enforced in the trader/gate).
+STRATEGIES = {
+    "prime": {"tag": "prime", "label": "PRIME", "prefix": "🟢 PRIME · ",
+               "start_h": 18, "end_h": 24, "session_name": "prime",
+               "window_text": "18:00–24:00"},
+    "asia": {"tag": "asia", "label": "ASIA", "prefix": "🟡 ASIA · ",
+             "start_h": 7, "end_h": 16, "session_name": "Asia hours",
+             "window_text": "07:00–16:00"},
+}
+STRATEGY_ORDER = ("prime", "asia")  # Prime has claim/entry priority
 
 
 def state_path():
@@ -510,15 +534,82 @@ def log_event(event):
         f.write(json.dumps(event) + "\n")
 
 
+def in_session(t, strat):
+    """True if bar time t is inside the strategy's entry session."""
+    return strat["start_h"] <= t.hour < strat["end_h"]
+
+
+def window_reaches_session(t, strat):
+    """True if a breakout on bar t has a retest touch bar inside the
+    strategy's session: some touch bar in [t+15m, t+12 bars] falls in
+    [start_h, end_h). For Prime this is exactly the original check
+    (first_retest < prime_end and last_retest >= prime_start)."""
+    first = t + timedelta(minutes=15)
+    last = t + timedelta(minutes=15 * RETEST_WINDOW)
+    for offset in (-1, 0, 1):
+        day = (t + timedelta(days=offset)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        start = day + timedelta(hours=strat["start_h"])
+        end = day + timedelta(hours=strat["end_h"])
+        if first < end and last >= start:
+            return True
+    return False
+
+
+def empty_state():
+    return {"last_bar": None,
+            "strategies": {tag: {"pending": None, "active": None}
+                           for tag in STRATEGY_ORDER}}
+
+
+def normalize_state(state):
+    """Coerce any historical state shape to the current one, in place:
+    {last_bar, strategies: {prime: {pending, active},
+                            asia: {pending, active}}}.
+    Old-format {last_bar, pending, active} maps pending/active to
+    Prime (Asia empty), so a live Prime pending/active survives the
+    redeploy. Missing/partial/corrupt pieces fail open to empty."""
+    if not isinstance(state, dict):
+        state = {}
+    strategies = state.get("strategies")
+    if not isinstance(strategies, dict):
+        strategies = {}
+        # Old format: top-level pending/active belong to Prime.
+        strategies["prime"] = {"pending": state.get("pending"),
+                               "active": state.get("active")}
+    out = {}
+    for tag in STRATEGY_ORDER:
+        s = strategies.get(tag)
+        if not isinstance(s, dict):
+            s = {}
+        pending, active = s.get("pending"), s.get("active")
+        for slot in (pending, active):
+            if isinstance(slot, dict):
+                slot.setdefault("strategy", tag)
+        # Reuse the slot dicts so references held by callers stay live.
+        s["pending"], s["active"] = pending, active
+        out[tag] = s
+    last_bar = state.get("last_bar")
+    state.clear()
+    state["last_bar"] = last_bar
+    state["strategies"] = out
+    return state
+
+
 def load_state():
     p = state_path()
     if p.exists():
-        with open(p) as f:
-            return json.load(f)
-    return {"last_bar": None, "pending": None, "active": None}
+        try:
+            with open(p) as f:
+                return normalize_state(json.load(f))
+        except (ValueError, OSError) as e:
+            print(f"state file unreadable ({e}); starting fresh",
+                  file=sys.stderr)
+    return empty_state()
 
 
 def save_state(state):
+    normalize_state(state)
     p = state_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "w") as f:
@@ -563,39 +654,22 @@ BACKTEST = {"trades": 118, "expectancy_R": 0.38, "win_rate_pct": 46.6,
             "profit_factor": 1.74, "max_drawdown_R": 5.4}
 
 
-def demo_digest_text(state):
-    """One detailed, readable daily report for the DEMO account."""
-    now = now_pp()
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    yesterday = today - timedelta(days=1)
-    events = load_events()
-    day = [e for e in events
-           if e["_t"].date() == yesterday.date()
-           or (e["_t"].date() == today.date() and e["_t"] <= now)]
-    setups = [e for e in day if e.get("type") == "setup"]
-    entries = [e for e in day if e.get("type") == "entry"]
-    exits = [e for e in day if e.get("type") == "exit"]
-    day_r = sum(e.get("net_R", 0) for e in exits)
-    day_usd = sum(e.get("pnl_usd", 0) for e in exits)
-    all_exits = [e for e in events if e.get("type") == "exit"]
-    tot_r = sum(e.get("net_R", 0) for e in all_exits)
-    tot_usd = sum(e.get("pnl_usd", 0) for e in all_exits)
-    n = len(all_exits)
-    wins = [e for e in all_exits if e.get("net_R", 0) > 0]
-    win_pct = round(100 * len(wins) / n) if n else 0
-    exp_r = round(tot_r / n, 2) if n else 0.0
+def _exit_stats(exits):
+    """Running stats over exit events (chronological order assumed)."""
+    n = len(exits)
+    wins = [e for e in exits if e.get("net_R", 0) > 0]
+    tot_r = sum(e.get("net_R", 0) for e in exits)
+    tot_usd = sum(e.get("pnl_usd", 0) for e in exits)
     gross_win = sum(e.get("net_R", 0) for e in wins)
-    gross_loss = sum(-e.get("net_R", 0) for e in all_exits if e.get("net_R", 0) <= 0)
-    pf = round(gross_win / gross_loss, 2) if gross_loss else None
-    cum, dd = 0.0, 0.0
-    peak = 0.0
-    for e in all_exits:
+    gross_loss = sum(-e.get("net_R", 0) for e in exits
+                     if e.get("net_R", 0) <= 0)
+    cum = peak = dd = 0.0
+    for e in exits:
         cum += e.get("net_R", 0)
         peak = max(peak, cum)
         dd = max(dd, peak - cum)
-    dd = round(dd, 1)
     streak, streak_dir = 0, None
-    for e in reversed(all_exits):
+    for e in reversed(exits):
         d = "W" if e.get("net_R", 0) > 0 else "L"
         if streak_dir is None:
             streak_dir, streak = d, 1
@@ -603,9 +677,45 @@ def demo_digest_text(state):
             streak += 1
         else:
             break
+    return {
+        "n": n, "wins": len(wins),
+        "win_pct": round(100 * len(wins) / n) if n else 0,
+        "tot_r": tot_r, "tot_usd": tot_usd,
+        "exp_r": round(tot_r / n, 2) if n else 0.0,
+        "pf": round(gross_win / gross_loss, 2) if gross_loss else None,
+        "dd": round(dd, 1), "streak": streak, "streak_dir": streak_dir,
+    }
+
+
+def demo_digest_text(state):
+    """One detailed, readable daily report for the DEMO account.
+    Prime and Asia last sessions are reported separately (untagged
+    historical events are Prime), plus combined totals. The
+    real-money gate and backtest comparison stay Prime-only: Prime
+    is the gate strategy, Asia is a separately tracked experiment."""
+    normalize_state(state)
+    now = now_pp()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    yesterday = today - timedelta(days=1)
+    events = load_events()
+    for e in events:
+        e.setdefault("strategy", "prime")  # untagged history = Prime
+
+    # Last-session windows: Prime setups form from 15:00, exits can
+    # run to ~04:45; Asia setups form from 04:00, exits to ~20:45.
+    windows = {
+        "prime": (yesterday + timedelta(hours=15),
+                  today + timedelta(hours=5)),
+        "asia": (yesterday + timedelta(hours=4),
+                 yesterday + timedelta(hours=21)),
+    }
+    session = {}
+    for tag in STRATEGY_ORDER:
+        lo, hi = windows[tag]
+        session[tag] = [e for e in events
+                        if e["strategy"] == tag and lo <= e["_t"] < hi]
 
     balance = equity = None
-    open_positions = []
     try:
         creds = load_credentials(creds_path())
         client = ExnessClient(creds=creds)
@@ -614,7 +724,6 @@ def demo_digest_text(state):
             st = snap.get("account_state", {})
             balance = float(st.get("balance", 0))
             equity = float(st.get("equity", 0))
-            open_positions = snap.get("positions", []) or []
     except Exception as e:
         print(f"digest snapshot failed: {e}", file=sys.stderr)
 
@@ -633,6 +742,43 @@ def demo_digest_text(state):
     def hhmm(t):
         return fmt_dt(t)[11:16]
 
+    def session_lines(tag, title):
+        day = session[tag]
+        setups = [e for e in day if e.get("type") == "setup"]
+        entries = [e for e in day if e.get("type") == "entry"]
+        exits = [e for e in day if e.get("type") == "exit"]
+        day_r = sum(e.get("net_R", 0) for e in exits)
+        day_usd = sum(e.get("pnl_usd", 0) for e in exits)
+        out = [title]
+        out.append("Setups (%d): %s" % (len(setups), " · ".join(
+            f"{e['side']} ${e['level']:,.2f} {hhmm(e['_t'])}"
+            for e in setups) or "—"))
+        out.append("Entries (%d): %s" % (len(entries), " · ".join(
+            f"{e['side']} ${e['entry']:,.2f} {hhmm(e['_t'])}"
+            for e in entries) or "—"))
+        if exits:
+            parts = []
+            for e in exits:
+                icon = "🎯" if e["outcome"] == "target" else ("🛑" if e["outcome"] == "stop" else "⏱️")
+                parts.append(f"{icon} {e['side']} {e['outcome']} {e['net_R']:+.2f}R ({e['pnl_usd']:+d}$) {hhmm(e['_t'])}")
+            out.append("Exits (%d): %s" % (len(exits), " · ".join(parts)))
+        else:
+            out.append("Exits (0)")
+        blocked = [e for e in day if e.get("type") == "blocked"
+                   and e.get("reason", "usd_bias") == "usd_bias"]
+        if blocked:
+            out.append("Blocked by USD bias (%d): %s" % (len(blocked), " · ".join(
+                f"{e['side']} ${e['entry']:,.2f} {hhmm(e['_t'])}" for e in blocked)))
+        slot_blocked = [e for e in day if e.get("type") == "blocked"
+                        and e.get("reason") == "slot_occupied"]
+        if slot_blocked:
+            out.append("Blocked, other position open (%d): %s" % (
+                len(slot_blocked), " · ".join(
+                    f"{e['side']} ${e['entry']:,.2f} {hhmm(e['_t'])}"
+                    for e in slot_blocked)))
+        out.append(f"Session net: {day_r:+.2f}R ({day_usd:+d}$)")
+        return out, day_r, day_usd
+
     L = [f"📋 Demo daily — {yesterday.strftime('%a %b %d')}"]
     if balance is not None:
         unreal = equity - balance
@@ -640,48 +786,59 @@ def demo_digest_text(state):
                  f"(unrealized {unreal:+.2f}$)")
     else:
         L.append("💰 Balance: n/a (snapshot failed)")
-    active = state.get("active")
-    if active:
-        side = "LONG" if active["dir"] == 1 else "SHORT"
-        L.append(f"📌 Open: {side} ${active['entry']:,.2f} "
-                 f"(SL ${active['stop']:,.2f} · TP ${active['target']:,.2f} · "
-                 f"{active.get('bars_held', 0)} bars held)")
-    else:
-        L.append("📌 Open: none")
+    open_lines = []
+    for tag in STRATEGY_ORDER:
+        active = state["strategies"][tag].get("active")
+        if active:
+            side = "LONG" if active["dir"] == 1 else "SHORT"
+            open_lines.append(
+                f"{STRATEGIES[tag]['prefix']}{side} ${active['entry']:,.2f} "
+                f"(SL ${active['stop']:,.2f} · TP ${active['target']:,.2f} · "
+                f"{active.get('bars_held', 0)} bars held)")
+    L.append("📌 Open: " + (" · ".join(open_lines) if open_lines else "none"))
     L.append("")
-    L.append(f"Yesterday ({yesterday.strftime('%a %b %d')})")
-    L.append("Setups (%d): %s" % (len(setups), " · ".join(
-        f"{e['side']} ${e['level']:,.2f} {hhmm(e['_t'])}" for e in setups) or "—"))
-    L.append("Entries (%d): %s" % (len(entries), " · ".join(
-        f"{e['side']} ${e['entry']:,.2f} {hhmm(e['_t'])}" for e in entries) or "—"))
-    if exits:
-        parts = []
-        for e in exits:
-            icon = "🎯" if e["outcome"] == "target" else ("🛑" if e["outcome"] == "stop" else "⏱️")
-            parts.append(f"{icon} {e['side']} {e['outcome']} {e['net_R']:+.2f}R ({e['pnl_usd']:+d}$) {hhmm(e['_t'])}")
-        L.append("Exits (%d): %s" % (len(exits), " · ".join(parts)))
-    else:
-        L.append("Exits (0)")
-    blocked = [e for e in day if e.get("type") == "blocked"]
-    if blocked:
-        L.append("Blocked by USD bias (%d): %s" % (len(blocked), " · ".join(
-            f"{e['side']} ${e['entry']:,.2f} {hhmm(e['_t'])}" for e in blocked)))
-    L.append(f"Day net: {day_r:+.2f}R ({day_usd:+d}$)")
+    prime_lines, prime_r, prime_usd = session_lines(
+        "prime", f"🟢 PRIME last session ({yesterday.strftime('%a %b %d')} evening)")
+    L += prime_lines
     L.append("")
-    L.append("Running (demo)")
-    L.append(f"• {n} trades · {len(wins)} wins ({win_pct}%) · {tot_r:+.2f}R ({tot_usd:+d}$)")
-    L.append(f"• Expectancy {exp_r:+.2f}R/trade · PF {pf if pf is not None else '—'} · Max DD {dd:.1f}R")
-    if n:
-        L.append(f"• Streak: {streak} {('wins' if streak_dir == 'W' else 'losses')} in a row")
+    asia_lines, asia_r, asia_usd = session_lines(
+        "asia", f"🟡 ASIA last session ({yesterday.strftime('%a %b %d')} daytime)")
+    L += asia_lines
+    L.append(f"Combined last sessions: {prime_r + asia_r:+.2f}R "
+             f"({prime_usd + asia_usd:+d}$)")
     L.append("")
-    L.append(f"vs backtest v13 ({BACKTEST['trades']} trades)")
+
+    stats = {}
+    for tag in STRATEGY_ORDER:
+        stats[tag] = _exit_stats(
+            [e for e in events if e.get("type") == "exit"
+             and e["strategy"] == tag])
+    stats["combined"] = _exit_stats(
+        [e for e in events if e.get("type") == "exit"])
+    L.append("Running (demo, separate tracking)")
+    for key, label in (("prime", "🟢 PRIME"), ("asia", "🟡 ASIA"),
+                       ("combined", "Combined")):
+        s = stats[key]
+        L.append(f"• {label}: {s['n']} trades · {s['wins']} wins "
+                 f"({s['win_pct']}%) · {s['tot_r']:+.2f}R ({s['tot_usd']:+d}$) · "
+                 f"exp {s['exp_r']:+.2f}R · PF "
+                 f"{s['pf'] if s['pf'] is not None else '—'} · "
+                 f"max DD {s['dd']:.1f}R")
+    prime = stats["prime"]
+    if prime["n"]:
+        L.append(f"• PRIME streak: {prime['streak']} "
+                 f"{('wins' if prime['streak_dir'] == 'W' else 'losses')} in a row")
+    L.append("")
+    L.append(f"vs backtest v13 PRIME ({BACKTEST['trades']} trades)")
+    n, exp_r, pf, win_pct, dd = (prime["n"], prime["exp_r"], prime["pf"],
+                                 prime["win_pct"], prime["dd"])
     if n:
         L.append(f"• Expectancy {exp_r:+.2f}R vs +{BACKTEST['expectancy_R']:.2f}R "
                  f"{'✓' if exp_r >= BACKTEST['expectancy_R'] else ('~' if exp_r > 0 else '✗')}")
         L.append(f"• Win {win_pct}% vs {BACKTEST['win_rate_pct']:.0f}% · "
                  f"PF {pf if pf is not None else '—'} vs {BACKTEST['profit_factor']}")
     else:
-        L.append("• No demo trades yet — comparison starts with the first trade.")
+        L.append("• No Prime demo trades yet — comparison starts with the first trade.")
     L.append("")
     start = datetime.fromisoformat(TARGET["start_date"]).replace(tzinfo=PP)
     weeks = max((now - start).days / 7.0, 0)
@@ -699,21 +856,275 @@ def demo_digest_text(state):
         (f"operational clean ({ops_issues} blocked/skipped)", ops_issues == 0),
     ]
     passed = sum(1 for _, ok in checks if ok)
-    L.append(f"🎯 Target for real money: {passed}/{len(checks)} checks passed")
+    L.append(f"🎯 Target for real money (PRIME): {passed}/{len(checks)} checks passed")
     for label, ok in checks:
         L.append(f"  {'✓' if ok else '·'} {label}")
     if passed == len(checks):
         L.append("Status: TARGET MET — ready for tiny real trades (0.01 lots first).")
     else:
         left = TARGET["min_trades"] - n
-        L.append(f"Status: not yet — {max(left, 0)} more trades to the sample size.")
+        L.append(f"Status: not yet — {max(left, 0)} more Prime trades to the sample size.")
     return "\n".join(L)
 
 
+def _alert(strat, text, bar_time, chat_id, dry_run, now):
+    """Strategy-tagged alert; body/structure unchanged from 885d668."""
+    return maybe_alert(strat["prefix"] + text, bar_time, chat_id,
+                       dry_run, now)
+
+
+def _check_exit(tag, strat, slot, row, chat_id, dry_run, now):
+    """Exit check for one strategy's active trade on this bar."""
+    a = slot.get("active")
+    if not a:
+        return
+    t = row["time"]
+    direction = a["dir"]
+    stop, target = a["stop"], a["target"]
+    hit_stop = (row["low"] <= stop) if direction == 1 else (row["high"] >= stop)
+    hit_tgt = (row["high"] >= target) if direction == 1 else (row["low"] <= target)
+    a["bars_held"] += 1
+    outcome = None
+    exit_price = None
+    if hit_stop and hit_tgt:
+        outcome, exit_price = "stop", stop
+    elif hit_stop:
+        outcome, exit_price = "stop", stop
+    elif hit_tgt:
+        outcome, exit_price = "target", target
+    elif a["bars_held"] >= MAX_BARS:
+        outcome, exit_price = "timeout", float(row["close"])
+    if not outcome:
+        return
+    gross_r = direction * (exit_price - a["entry"]) / a["stop_dist"]
+    net_r = gross_r - COST / a["stop_dist"]
+    pnl = round(net_r * RISK_USD)
+    side = "LONG" if direction == 1 else "SHORT"
+    icon = "🎯" if outcome == "target" else ("🛑" if outcome == "stop" else "⏱️")
+    reason = {"target": "target hit", "stop": "stop hit",
+              "timeout": "time up (max hold)"}[outcome]
+    text = (f"{icon} EXIT — {side} closed (DEMO)\n"
+            f"Reason: {reason} on the {t:%H:%M} candle\n"
+            f"Exit price: ${exit_price:,.2f} · "
+            f"entry was ${a['entry']:,.2f}\n"
+            f"Result: {net_r:+.2f}R ({pnl:+d}$) · "
+            f"{a['bars_held']} candles held.")
+    _alert(strat, text, t, chat_id, dry_run, now)
+    log_event({"type": "exit", "strategy": tag, "time": fmt_dt(t),
+               "side": side, "outcome": outcome,
+               "exit_price": round(exit_price, 2),
+               "net_R": round(net_r, 2), "pnl_usd": pnl,
+               "entry": a["entry"], "entry_time": a["entry_time"]})
+    log_journal({"type": "exit", "strategy": tag, "time": fmt_dt(t),
+                 "side": side, "outcome": outcome,
+                 "exit_price": round(exit_price, 2),
+                 "net_R": round(net_r, 2), "pnl_usd": pnl,
+                 "entry": a["entry"], "entry_time": a["entry_time"],
+                 "ctx": a.get("ctx")})
+    slot["active"] = None
+
+
+def _resolve_pending(tag, strat, slot, state, row, k, feats,
+                     chat_id, dry_run, now):
+    """Retest resolution for one strategy's pending setup on this bar:
+    entry, no-trade (outside session / stop too small / dollar filter
+    / shared slot occupied), expiry, or mid-window progress note."""
+    p = slot.get("pending")
+    if not p:
+        return
+    t = row["time"]
+    direction = p["dir"]
+    side = "LONG" if direction == 1 else "SHORT"
+    # Candle position in the retest window (1 = first candle after
+    # the breakout), for chart-comparable alerts.
+    candle_no = int((t - parse_dt(p["signal_time"])).total_seconds() // 900)
+    touched = (row["low"] <= p["level"]) if direction == 1 else (row["high"] >= p["level"])
+    expired = t > parse_dt(p["deadline"])
+    if touched and in_session(t, strat):
+        entry = float(row["close"])
+        stop_dist = p["atr"]
+        if stop_dist < 2.0:
+            log_event({"type": "stop_too_small", "strategy": tag,
+                       "time": fmt_dt(t), "side": side,
+                       "level": p["level"], "atr": stop_dist})
+            _alert(strat,
+                   f"⛔ NO TRADE — {side} skipped (DEMO)\n"
+                   f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+                   f"(candle {candle_no} of {RETEST_WINDOW})\n"
+                   f"Reason: stop too small (ATR ${stop_dist:,.2f} < $2).",
+                   t, chat_id, dry_run, now)
+            slot["pending"] = None
+            return
+        bias, _info = usd_bias()
+        if bias != 0 and bias != direction:
+            log_event({"type": "blocked", "strategy": tag,
+                       "time": fmt_dt(t), "side": side,
+                       "reason": "usd_bias",
+                       "entry": round(entry, 2), "level": p["level"]})
+            ctx = feats.context(k, direction, disp_atr=p.get("disp_atr"))
+            log_journal({"type": "block", "strategy": tag,
+                         "time": fmt_dt(t), "side": side,
+                         "reason": "usd_bias",
+                         "entry": round(entry, 2), "level": p["level"],
+                         "ctx": ctx})
+            _alert(strat,
+                   f"⛔ NO TRADE — {side} blocked (DEMO)\n"
+                   f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+                   f"(candle {candle_no} of {RETEST_WINDOW})\n"
+                   f"Reason: dollar filter — dollar "
+                   f"{'strengthening, longs off' if direction == 1 else 'weakening, shorts off'} today.",
+                   t, chat_id, dry_run, now)
+            slot["pending"] = None
+            return
+        # Shared one-position slot: the other strategy's active trade
+        # blocks this entry (exits were processed first this bar, so
+        # a same-bar exit has already freed the slot).
+        blocker = next((o for o in STRATEGY_ORDER
+                        if o != tag
+                        and state["strategies"][o].get("active")), None)
+        if blocker:
+            log_event({"type": "blocked", "strategy": tag,
+                       "time": fmt_dt(t), "side": side,
+                       "reason": "slot_occupied", "blocker": blocker,
+                       "entry": round(entry, 2), "level": p["level"]})
+            ctx = feats.context(k, direction, disp_atr=p.get("disp_atr"))
+            log_journal({"type": "block", "strategy": tag,
+                         "time": fmt_dt(t), "side": side,
+                         "reason": "slot_occupied", "blocker": blocker,
+                         "entry": round(entry, 2), "level": p["level"],
+                         "ctx": ctx})
+            _alert(strat,
+                   f"⛔ NO TRADE — {side} blocked (DEMO)\n"
+                   f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+                   f"(candle {candle_no} of {RETEST_WINDOW})\n"
+                   f"Reason: blocked — {STRATEGIES[blocker]['label']} "
+                   f"position open (one shared position slot).",
+                   t, chat_id, dry_run, now)
+            slot["pending"] = None
+            return
+        stop = entry - direction * stop_dist
+        target = entry + direction * TARGET_MULT * stop_dist
+        lots = floor_lots(stop_dist)
+        # Perception only: FVG/OB touch at the retest bar, displacement
+        # from the breakout bar (stored in pending).
+        ctx = feats.context(k, direction, disp_atr=p.get("disp_atr"))
+        slot["active"] = {"dir": direction, "strategy": tag,
+                          "entry": round(entry, 2),
+                          "stop": round(stop, 2),
+                          "target": round(target, 2),
+                          "stop_dist": round(stop_dist, 2),
+                          "entry_time": fmt_dt(t), "bars_held": 0,
+                          "ctx": ctx}
+        text = (f"🧪 ENTRY — {side} (DEMO)\n"
+                f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+                f"(candle {candle_no} of {RETEST_WINDOW})\n"
+                f"Entry price: ${entry:,.2f} (that candle's close)\n"
+                f"Stop ${stop:,.2f} · Target ${target:,.2f} · "
+                f"Size ~{lots} lots (${RISK_USD} risk)\n"
+                f"Max hold {MAX_BARS} candles\n"
+                f"Context: {fmt_context(ctx)}")
+        _alert(strat, text, t, chat_id, dry_run, now)
+        log_event({"type": "entry", "strategy": tag, "time": fmt_dt(t),
+                   "side": side, "entry": round(entry, 2),
+                   "stop": round(stop, 2), "target": round(target, 2),
+                   "lots": lots, "level": p["level"]})
+        log_journal({"type": "entry", "strategy": tag, "time": fmt_dt(t),
+                     "side": side, "entry": round(entry, 2),
+                     "stop": round(stop, 2), "target": round(target, 2),
+                     "lots": lots, "level": p["level"], "ctx": ctx})
+        slot["pending"] = None
+    elif touched:
+        log_event({"type": "retest_outside_prime", "strategy": tag,
+                   "time": fmt_dt(t), "side": side, "level": p["level"]})
+        _alert(strat,
+               f"⌛ NO TRADE — {side} touched outside "
+               f"{strat['session_name']} (DEMO)\n"
+               f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+               f"(candle {candle_no} of {RETEST_WINDOW}), "
+               f"outside {strat['window_text']}. No trade.",
+               t, chat_id, dry_run, now)
+        slot["pending"] = None
+    elif expired:
+        log_event({"type": "retest_expired", "strategy": tag,
+                   "time": fmt_dt(t), "side": side, "level": p["level"]})
+        _alert(strat,
+               f"⌛ NO TRADE — {side} expired (DEMO)\n"
+               f"Price never touched ${p['level']:,.2f} in "
+               f"{RETEST_WINDOW} candles "
+               f"({parse_dt(p['signal_time']):%H:%M} → "
+               f"{parse_dt(p['deadline']):%H:%M}).",
+               t, chat_id, dry_run, now)
+        slot["pending"] = None
+    elif candle_no == RETEST_WINDOW // 2:
+        # Still waiting at the mid-window candle: one progress note
+        # so the pending setup can be followed on the chart.
+        close = float(row["close"])
+        dist = abs(close - p["level"])
+        _alert(strat,
+               f"⏳ STILL WAITING — {side} (DEMO)\n"
+               f"Candle {candle_no} of {RETEST_WINDOW} · deadline "
+               f"{parse_dt(p['deadline']):%H:%M}\n"
+               f"Waiting price ${p['level']:,.2f} · price now "
+               f"${close:,.2f} (${dist:,.2f} away).",
+               t, chat_id, dry_run, now)
+
+
+def _claim_setup(tag, strat, slot, row, k, feats, direction,
+                 chat_id, dry_run, now):
+    """Claim a breakout bar as this strategy's pending setup."""
+    t = row["time"]
+    level = float(row["upper"]) if direction == 1 else float(row["lower"])
+    atr = float(row["atr"])
+    deadline = t + timedelta(minutes=15 * RETEST_WINDOW)
+    side = "LONG" if direction == 1 else "SHORT"
+    # Perception only: displacement of the breakout bar, stored in
+    # pending so the entry can report it (the bar may have scrolled
+    # out of the window by then).
+    ctx = feats.context(k, direction)
+    slot["pending"] = {"dir": direction, "strategy": tag,
+                       "level": round(level, 2), "atr": round(atr, 2),
+                       "signal_time": fmt_dt(t),
+                       "deadline": fmt_dt(deadline),
+                       "disp_atr": ctx["disp_atr"]}
+    bias, _binfo = usd_bias()
+    if bias == 0:
+        bias_line = "Dollar filter: no read (fail-open)."
+    elif bias == direction:
+        bias_line = (f"Dollar filter today: "
+                     f"{'longs' if direction == 1 else 'shorts'} allowed.")
+    else:
+        bias_line = (f"Dollar filter today: "
+                     f"{'shorts' if direction == 1 else 'longs'} only — "
+                     f"this {side.lower()} will be blocked if it touches.")
+    text = (f"👀 BREAKOUT — {side} (DEMO)\n"
+            f"Breakout candle: {t:%H:%M} (M15 close "
+            f"{'above' if direction == 1 else 'below'} the level)\n"
+            f"Waiting price: ${level:,.2f} "
+            f"({'highest high' if direction == 1 else 'lowest low'} "
+            f"of last 30 candles) — price must come back and touch it\n"
+            f"Candle 0 of {RETEST_WINDOW} · deadline candle {deadline:%H:%M}\n"
+            f"{bias_line}\n"
+            f"Context: {fmt_context(ctx)}")
+    _alert(strat, text, t, chat_id, dry_run, now)
+    log_event({"type": "setup", "strategy": tag, "time": fmt_dt(t),
+               "side": side, "level": round(level, 2),
+               "atr": round(atr, 2)})
+    log_journal({"type": "setup", "strategy": tag, "time": fmt_dt(t),
+                 "side": side, "level": round(level, 2),
+                 "atr": round(atr, 2), "ctx": ctx})
+
+
 def advance_state(ind_bars, state, now, chat_id, dry_run):
-    """Run the v13 state machine over closed bars newer than
-    state['last_bar']. Mutates and saves state, logs events, sends
-    alerts. Returns (state, processed_count)."""
+    """Run the v13 state machines (Prime + Asia in parallel) over
+    closed bars newer than state['last_bar']. Mutates and saves state,
+    logs events, sends alerts. Returns (state, processed_count).
+
+    Per bar, in order: exits (both strategies, so a same-bar exit
+    frees the shared slot), pending retest resolution (Prime first),
+    then breakout claim (Prime first; a strategy that had a pending
+    or active trade at bar start cannot claim that bar -- the
+    original single-strategy behavior, preserved per strategy)."""
+    normalize_state(state)
     closed = ind_bars[:-1]  # latest bar is still forming; only closed count
     if not closed:
         print("no closed bars", file=sys.stderr)
@@ -739,241 +1150,50 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
         t = row["time"]
         if row.get("upper") is None or row.get("atr") is None:
             continue
-        hour = t.hour
-        in_prime = 18 <= hour < 24
+        slots = state["strategies"]
+        busy_at_start = {tag: bool(slots[tag].get("pending")
+                                   or slots[tag].get("active"))
+                         for tag in STRATEGY_ORDER}
 
-        # 1. Active demo trade: check exit on this bar.
-        if state.get("active"):
-            a = state["active"]
-            direction = a["dir"]
-            stop, target = a["stop"], a["target"]
-            hit_stop = (row["low"] <= stop) if direction == 1 else (row["high"] >= stop)
-            hit_tgt = (row["high"] >= target) if direction == 1 else (row["low"] <= target)
-            a["bars_held"] += 1
-            outcome = None
-            exit_price = None
-            if hit_stop and hit_tgt:
-                outcome, exit_price = "stop", stop
-            elif hit_stop:
-                outcome, exit_price = "stop", stop
-            elif hit_tgt:
-                outcome, exit_price = "target", target
-            elif a["bars_held"] >= MAX_BARS:
-                outcome, exit_price = "timeout", float(row["close"])
-            if outcome:
-                gross_r = direction * (exit_price - a["entry"]) / a["stop_dist"]
-                net_r = gross_r - COST / a["stop_dist"]
-                pnl = round(net_r * RISK_USD)
-                side = "LONG" if direction == 1 else "SHORT"
-                icon = "🎯" if outcome == "target" else ("🛑" if outcome == "stop" else "⏱️")
-                reason = {"target": "target hit", "stop": "stop hit",
-                          "timeout": "time up (max hold)"}[outcome]
-                text = (f"{icon} EXIT — {side} closed (DEMO)\n"
-                        f"Reason: {reason} on the {t:%H:%M} candle\n"
-                        f"Exit price: ${exit_price:,.2f} · "
-                        f"entry was ${a['entry']:,.2f}\n"
-                        f"Result: {net_r:+.2f}R ({pnl:+d}$) · "
-                        f"{a['bars_held']} candles held.")
-                maybe_alert(text, t, chat_id, dry_run, now)
-                log_event({"type": "exit", "time": fmt_dt(t), "side": side,
-                           "outcome": outcome, "exit_price": round(exit_price, 2),
-                           "net_R": round(net_r, 2), "pnl_usd": pnl,
-                           "entry": a["entry"], "entry_time": a["entry_time"]})
-                log_journal({"type": "exit", "time": fmt_dt(t), "side": side,
-                             "outcome": outcome,
-                             "exit_price": round(exit_price, 2),
-                             "net_R": round(net_r, 2), "pnl_usd": pnl,
-                             "entry": a["entry"],
-                             "entry_time": a["entry_time"],
-                             "ctx": a.get("ctx")})
-                state["active"] = None
-            state["last_bar"] = fmt_dt(t)
-            save_state(state)
-            continue
+        # 1. Active trades: check exits first (frees the shared slot).
+        for tag in STRATEGY_ORDER:
+            _check_exit(tag, STRATEGIES[tag], slots[tag], row,
+                        chat_id, dry_run, now)
 
-        # 2. Pending retest: check touch on this bar.
-        if state.get("pending"):
-            p = state["pending"]
-            direction = p["dir"]
-            # Candle position in the retest window (1 = first candle
-            # after the breakout), for chart-comparable alerts.
-            candle_no = int((t - parse_dt(p["signal_time"])).total_seconds() // 900)
-            touched = (row["low"] <= p["level"]) if direction == 1 else (row["high"] >= p["level"])
-            expired = t > parse_dt(p["deadline"])
-            if touched and in_prime:
-                entry = float(row["close"])
-                stop_dist = p["atr"]
-                if stop_dist < 2.0:
-                    log_event({"type": "stop_too_small", "time": fmt_dt(t),
-                               "side": "LONG" if direction == 1 else "SHORT",
-                               "level": p["level"], "atr": stop_dist})
-                    maybe_alert(
-                        f"⛔ NO TRADE — {'LONG' if direction == 1 else 'SHORT'} "
-                        f"skipped (DEMO)\n"
-                        f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
-                        f"(candle {candle_no} of {RETEST_WINDOW})\n"
-                        f"Reason: stop too small (ATR ${stop_dist:,.2f} < $2).",
-                        t, chat_id, dry_run, now)
-                    state["pending"] = None
-                    state["last_bar"] = fmt_dt(t)
-                    save_state(state)
-                    continue
-                bias, _info = usd_bias()
-                if bias != 0 and bias != direction:
-                    log_event({"type": "blocked", "time": fmt_dt(t),
-                               "side": "LONG" if direction == 1 else "SHORT",
-                               "reason": "usd_bias",
-                               "entry": round(entry, 2), "level": p["level"]})
-                    ctx = feats.context(k, direction, disp_atr=p.get("disp_atr"))
-                    log_journal({"type": "block", "time": fmt_dt(t),
-                                 "side": "LONG" if direction == 1 else "SHORT",
-                                 "reason": "usd_bias",
-                                 "entry": round(entry, 2), "level": p["level"],
-                                 "ctx": ctx})
-                    maybe_alert(
-                        f"⛔ NO TRADE — {'LONG' if direction == 1 else 'SHORT'} "
-                        f"blocked (DEMO)\n"
-                        f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
-                        f"(candle {candle_no} of {RETEST_WINDOW})\n"
-                        f"Reason: dollar filter — dollar "
-                        f"{'strengthening, longs off' if direction == 1 else 'weakening, shorts off'} today.",
-                        t, chat_id, dry_run, now)
-                    state["pending"] = None
-                    state["last_bar"] = fmt_dt(t)
-                    save_state(state)
-                    continue
-                stop = entry - direction * stop_dist
-                target = entry + direction * TARGET_MULT * stop_dist
-                lots = floor_lots(stop_dist)
-                side = "LONG" if direction == 1 else "SHORT"
-                # Perception only: FVG/OB touch at the retest bar,
-                # displacement from the breakout bar (stored in pending).
-                ctx = feats.context(k, direction, disp_atr=p.get("disp_atr"))
-                state["active"] = {"dir": direction, "entry": round(entry, 2),
-                                   "stop": round(stop, 2), "target": round(target, 2),
-                                   "stop_dist": round(stop_dist, 2),
-                                   "entry_time": fmt_dt(t), "bars_held": 0,
-                                   "ctx": ctx}
-                text = (f"🧪 ENTRY — {side} (DEMO)\n"
-                        f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
-                        f"(candle {candle_no} of {RETEST_WINDOW})\n"
-                        f"Entry price: ${entry:,.2f} (that candle's close)\n"
-                        f"Stop ${stop:,.2f} · Target ${target:,.2f} · "
-                        f"Size ~{lots} lots (${RISK_USD} risk)\n"
-                        f"Max hold {MAX_BARS} candles\n"
-                        f"Context: {fmt_context(ctx)}")
-                maybe_alert(text, t, chat_id, dry_run, now)
-                log_event({"type": "entry", "time": fmt_dt(t), "side": side,
-                           "entry": round(entry, 2), "stop": round(stop, 2),
-                           "target": round(target, 2), "lots": lots,
-                           "level": p["level"]})
-                log_journal({"type": "entry", "time": fmt_dt(t), "side": side,
-                             "entry": round(entry, 2), "stop": round(stop, 2),
-                             "target": round(target, 2), "lots": lots,
-                             "level": p["level"], "ctx": ctx})
-                state["pending"] = None
-            elif touched:
-                log_event({"type": "retest_outside_prime", "time": fmt_dt(t),
-                           "side": "LONG" if direction == 1 else "SHORT",
-                           "level": p["level"]})
-                maybe_alert(
-                    f"⌛ NO TRADE — {'LONG' if direction == 1 else 'SHORT'} "
-                    f"touched outside prime (DEMO)\n"
-                    f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
-                    f"(candle {candle_no} of {RETEST_WINDOW}), "
-                    f"outside 18:00–24:00. No trade.",
-                    t, chat_id, dry_run, now)
-                state["pending"] = None
-            elif expired:
-                log_event({"type": "retest_expired", "time": fmt_dt(t),
-                           "side": "LONG" if direction == 1 else "SHORT",
-                           "level": p["level"]})
-                maybe_alert(
-                    f"⌛ NO TRADE — {'LONG' if direction == 1 else 'SHORT'} "
-                    f"expired (DEMO)\n"
-                    f"Price never touched ${p['level']:,.2f} in "
-                    f"{RETEST_WINDOW} candles "
-                    f"({parse_dt(p['signal_time']):%H:%M} → "
-                    f"{parse_dt(p['deadline']):%H:%M}).",
-                    t, chat_id, dry_run, now)
-                state["pending"] = None
-            elif candle_no == RETEST_WINDOW // 2:
-                # Still waiting at the mid-window candle: one progress
-                # note so the pending setup can be followed on the chart.
-                close = float(row["close"])
-                dist = abs(close - p["level"])
-                maybe_alert(
-                    f"⏳ STILL WAITING — {'LONG' if direction == 1 else 'SHORT'} "
-                    f"(DEMO)\n"
-                    f"Candle {candle_no} of {RETEST_WINDOW} · deadline "
-                    f"{parse_dt(p['deadline']):%H:%M}\n"
-                    f"Waiting price ${p['level']:,.2f} · price now "
-                    f"${close:,.2f} (${dist:,.2f} away).",
-                    t, chat_id, dry_run, now)
-            state["last_bar"] = fmt_dt(t)
-            save_state(state)
-            continue
+        # 2. Pending retests: Prime resolves before Asia, so Prime
+        # wins the shared slot when both touch on the same bar.
+        for tag in STRATEGY_ORDER:
+            _resolve_pending(tag, STRATEGIES[tag], slots[tag], state,
+                             row, k, feats, chat_id, dry_run, now)
 
-        # 3. No pending/active: check for a fresh breakout close.
+        # 3. Fresh breakout close: Prime claims first if its retest
+        # window can reach prime (exactly as before, including
+        # breakouts formed in Asia/gap hours); Asia claims only what
+        # Prime did not, if its window can reach Asia hours. A
+        # strategy busy at bar start cannot claim this bar; the other
+        # strategy's pending/active does not block a claim.
         direction = 0
         if row["close"] > row["upper"]:
             direction = 1
         elif row["close"] < row["lower"]:
             direction = -1
         if direction:
-            day = t.replace(hour=0, minute=0, second=0, microsecond=0)
-            prime_start = day + timedelta(hours=18)
-            prime_end = day + timedelta(hours=24)
-            first_retest = t + timedelta(minutes=15)
-            last_retest = t + timedelta(minutes=15 * RETEST_WINDOW)
-            window_reaches_prime = first_retest < prime_end and last_retest >= prime_start
-            if not window_reaches_prime:
-                state["last_bar"] = fmt_dt(t)
-                save_state(state)
-                continue
-            level = float(row["upper"]) if direction == 1 else float(row["lower"])
-            atr = float(row["atr"])
-            deadline = t + timedelta(minutes=15 * RETEST_WINDOW)
-            side = "LONG" if direction == 1 else "SHORT"
-            # Perception only: displacement of the breakout bar, stored
-            # in pending so the entry can report it (the bar may have
-            # scrolled out of the window by then).
-            ctx = feats.context(k, direction)
-            state["pending"] = {"dir": direction, "level": round(level, 2),
-                                "atr": round(atr, 2), "signal_time": fmt_dt(t),
-                                "deadline": fmt_dt(deadline),
-                                "disp_atr": ctx["disp_atr"]}
-            bias, _binfo = usd_bias()
-            if bias == 0:
-                bias_line = "Dollar filter: no read (fail-open)."
-            elif bias == direction:
-                bias_line = (f"Dollar filter today: "
-                             f"{'longs' if direction == 1 else 'shorts'} allowed.")
-            else:
-                bias_line = (f"Dollar filter today: "
-                             f"{'shorts' if direction == 1 else 'longs'} only — "
-                             f"this {side.lower()} will be blocked if it touches.")
-            text = (f"👀 BREAKOUT — {side} (DEMO)\n"
-                    f"Breakout candle: {t:%H:%M} (M15 close "
-                    f"{'above' if direction == 1 else 'below'} the level)\n"
-                    f"Waiting price: ${level:,.2f} "
-                    f"({'highest high' if direction == 1 else 'lowest low'} "
-                    f"of last 30 candles) — price must come back and touch it\n"
-                    f"Candle 0 of {RETEST_WINDOW} · deadline candle {deadline:%H:%M}\n"
-                    f"{bias_line}\n"
-                    f"Context: {fmt_context(ctx)}")
-            maybe_alert(text, t, chat_id, dry_run, now)
-            log_event({"type": "setup", "time": fmt_dt(t), "side": side,
-                       "level": round(level, 2), "atr": round(atr, 2)})
-            log_journal({"type": "setup", "time": fmt_dt(t), "side": side,
-                         "level": round(level, 2), "atr": round(atr, 2),
-                         "ctx": ctx})
+            for tag in STRATEGY_ORDER:
+                if busy_at_start[tag]:
+                    continue
+                slot = slots[tag]
+                if slot.get("pending") or slot.get("active"):
+                    continue
+                if not window_reaches_session(t, STRATEGIES[tag]):
+                    continue
+                _claim_setup(tag, STRATEGIES[tag], slot, row, k, feats,
+                             direction, chat_id, dry_run, now)
+                break
         state["last_bar"] = fmt_dt(t)
         save_state(state)
 
     print(f"processed {len(new_bars)} new bar(s), last {state['last_bar']}")
     return state, len(new_bars)
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Exness demo watcher (v13 rule)")
@@ -1002,13 +1222,18 @@ def main(argv=None):
         return 0
 
     if not args.force:
+        # Coverage: Mon-Fri all day (Asia setups form from 04:00,
+        # Asia entries 07:00-16:00, Prime setups from 15:00, Prime
+        # entries 18:00-24:00, exits can run past midnight) plus the
+        # Sat 00:00-05:15 tail for Friday Prime exits. Weekend
+        # daytime is skipped (market closed). Running all weekday
+        # hours means Asia entries are processed in real time, never
+        # discovered hours late in an evening catch-up.
         minutes = now.hour * 60 + now.minute
-        in_window = (17 * 60 + 45) <= minutes or minutes <= 15
-        weekday = now.weekday()
-        if minutes <= 15 and weekday == 0:
-            in_window = False
-        if not in_window or weekday == 6:
-            print(f"outside prime window ({now}), skipping")
+        weekday = now.weekday()  # Mon=0 .. Sun=6
+        in_window = weekday <= 4 or (weekday == 5 and minutes <= 5 * 60 + 15)
+        if not in_window:
+            print(f"outside trading window ({now}), skipping")
             return 0
 
     try:

@@ -381,7 +381,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.0.0")
+        self.assertEqual(m.get("version"), "1.1.0")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -480,13 +480,13 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.0.0", text)
+        self.assertIn("brain v1.1.0", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
                             / "alive_notes.json").read_text())
-        self.assertEqual(notes["evening"], "2026-12-07")
-        self.assertTrue(notes["prime_start_sent"])
+        self.assertEqual(notes["prime"]["date"], "2026-12-07")
+        self.assertTrue(notes["prime"]["start_sent"])
         # Later prime runs, the tail, and a "restart" (same DATA_DIR,
         # state re-read from disk) must not resend.
         self.assertIsNone(self.prime_start(
@@ -545,7 +545,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         notes = json.loads((Path(self.tmp.name)
                             / "alive_notes.json").read_text())
-        self.assertTrue(notes["prime_start_sent"])
+        self.assertTrue(notes["prime"]["start_sent"])
 
     def test_dry_run_does_not_persist(self):
         text = daemon.maybe_alive_notes(self.MON, dry_run=True,
@@ -573,9 +573,18 @@ class TestAliveNotes(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
 
     def test_no_note_outside_prime_or_sunday(self):
-        self.assertIsNone(daemon.maybe_alive_notes(
+        # Monday midday is inside the Asia session now: the Asia
+        # start note fires (tagged), exactly once.
+        text = daemon.maybe_alive_notes(
             datetime(2026, 12, 7, 12, 0, tzinfo=w.PP), dry_run=False,
+            send_fn=self.rec)
+        self.assertIsNotNone(text)
+        self.assertIn("🟡 ASIA", text)
+        self.assertIn("Watching Asia session", text)
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 7, 12, 15, tzinfo=w.PP), dry_run=False,
             send_fn=self.rec))
+        self.sent.clear()
         self.assertIsNone(daemon.maybe_alive_notes(
             datetime(2026, 12, 13, 18, 0, tzinfo=w.PP), dry_run=False,
             send_fn=self.rec))
@@ -599,8 +608,14 @@ class TestAliveNotes(unittest.TestCase):
             {"type": "blocked", "time": "2026-12-07 21:00:00+07:00",
              "side": "SHORT", "reason": "usd_bias", "entry": 3795.0,
              "level": 3790.0},
+            # Asia-tagged evening event: must not count for Prime.
+            {"type": "exit", "strategy": "asia",
+             "time": "2026-12-07 19:00:00+07:00",
+             "entry_time": "2026-12-07 15:00:00+07:00",
+             "side": "LONG", "outcome": "target",
+             "net_R": 1.0, "pnl_usd": 100},
             # Outside the evening window: must not count.
-            {"type": "setup", "time": "2026-12-07 17:00:00+07:00",
+            {"type": "setup", "time": "2026-12-07 14:00:00+07:00",
              "side": "LONG", "level": 3790.0, "atr": 9.2},
             # Not a setup/entry/exit/block: must not count.
             {"type": "retest_expired", "time": "2026-12-07 22:00:00+07:00",
@@ -732,6 +747,560 @@ class TestCandleSaving(unittest.TestCase):
         self.assertIn("xauusd_m15_candles.jsonl", snap["files"])
         self.assertNotIn("SECRET", json.dumps(snap))
 
+
+
+class TestParallelAsia(unittest.TestCase):
+    """Parallel Asia strategy (2026-12-11): same rule, 07:00-16:00
+    entries, Prime claims first, shared one-position slot, separate
+    tagged tracking. Prime behavior must be unchanged."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+        w.usd_bias = lambda: (0, None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.environ.pop("DATA_DIR", None)
+        w.usd_bias = lambda: (0, None)
+
+    def _events(self):
+        p = Path(self.tmp.name) / "demo_paper_trades.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+    def _journal(self):
+        p = Path(self.tmp.name) / "trade_journal.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+    def _run(self, after_closes, breakout_at, now_at, state=None):
+        """40 flat bars, then after_closes starting with the breakout
+        bar at breakout_at. Returns (state, stdout, ind)."""
+        import io
+        from contextlib import redirect_stdout
+        closes = [3600.0] * 40 + list(after_closes)
+        t0 = w.parse_dt(breakout_at) - timedelta(hours=10)
+        bars, price = [], 3600.0
+        for i, c in enumerate(closes):
+            bars.append({"time": t0 + timedelta(minutes=15 * i),
+                         "open": price, "high": max(price, c) + 1.0,
+                         "low": min(price, c) - 1.0, "close": c})
+            price = c
+        ind = w.compute_indicators(bars)
+        if state is None:
+            state = {"last_bar": w.fmt_dt(ind[39]["time"]),
+                     "pending": None, "active": None}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            w.advance_state(ind, state, w.parse_dt(now_at),
+                            "7989720061", True)
+        return state, buf.getvalue(), ind
+
+    def _hand(self, specs):
+        """Hand-built indicator bars: (time, open, high, low, close)."""
+        return [{"time": w.parse_dt(t), "open": o, "high": h, "low": l,
+                 "close": c, "upper": 3601.0, "lower": 3599.0,
+                 "atr": 5.0} for t, o, h, l, c in specs]
+
+    def _hand_run(self, specs, state, now_at):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            w.advance_state(self._hand(specs), state,
+                            w.parse_dt(now_at), "7989720061", True)
+        return buf.getvalue()
+
+    @staticmethod
+    def _slot(pending=None, active=None):
+        return {"pending": pending, "active": active}
+
+    def test_asia_setup_entry_exit_tagged(self):
+        state, out, _ind = self._run(
+            [3620.0, 3600.5, 3610.0, 3620.0, 3630.0],
+            "2026-12-07T10:00:00+07:00", "2026-12-07T12:00:00+07:00")
+        events = self._events()
+        self.assertEqual([e["type"] for e in events],
+                         ["setup", "entry", "exit"])
+        self.assertTrue(all(e["strategy"] == "asia" for e in events))
+        self.assertIn("🟡 ASIA · 👀 BREAKOUT", out)
+        self.assertIn("🟡 ASIA · 🧪 ENTRY", out)
+        self.assertNotIn("🟢 PRIME", out)
+        journal = self._journal()
+        self.assertTrue(journal)
+        self.assertTrue(all(e["strategy"] == "asia" for e in journal))
+        self.assertIsNone(state["strategies"]["asia"]["active"])
+        self.assertIsNone(state["strategies"]["prime"]["pending"])
+
+    def test_asia_dollar_filter_block(self):
+        w.usd_bias = lambda: (-1, None)  # shorts only
+        state, out, _ind = self._run(
+            [3620.0, 3600.5, 3610.0],
+            "2026-12-07T10:00:00+07:00", "2026-12-07T12:00:00+07:00")
+        blocked = [e for e in self._events() if e["type"] == "blocked"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["strategy"], "asia")
+        self.assertEqual(blocked[0]["reason"], "usd_bias")
+        self.assertIn("🟡 ASIA · ⛔ NO TRADE", out)
+        self.assertNotIn("ENTRY", out)
+        self.assertIsNone(state["strategies"]["asia"]["pending"])
+
+    def test_asia_touch_outside_session_no_trade(self):
+        # 05:00 breakout: window reaches Asia (07:00) but not prime,
+        # so Asia claims it; a 05:15 touch is outside Asia hours.
+        state, out, _ind = self._run(
+            [3620.0, 3600.5, 3610.0],
+            "2026-12-07T05:00:00+07:00", "2026-12-07T08:00:00+07:00")
+        events = self._events()
+        self.assertEqual(events[0]["type"], "setup")
+        self.assertEqual(events[0]["strategy"], "asia")
+        outside = [e for e in events if e["type"] == "retest_outside_prime"]
+        self.assertEqual(len(outside), 1)
+        self.assertEqual(outside[0]["strategy"], "asia")
+        self.assertIn("touched outside Asia hours", out)
+        self.assertIn("outside 07:00–16:00", out)
+        self.assertNotIn("ENTRY", out)
+        self.assertIsNone(state["strategies"]["asia"]["pending"])
+
+    def test_prime_claims_1500_breakout_unchanged(self):
+        # Follow-on bars stay below the new Donchian upper so no
+        # second breakout forms (Asia would claim that one while
+        # Prime is pending -- see test_asia_claims_when_prime_busy).
+        state, out, _ind = self._run(
+            [3620.0, 3615.0, 3615.0],
+            "2026-12-07T15:00:00+07:00", "2026-12-07T16:00:00+07:00")
+        setups = [e for e in self._events() if e["type"] == "setup"]
+        self.assertEqual(len(setups), 1)
+        self.assertEqual(setups[0]["strategy"], "prime")
+        self.assertIn("🟢 PRIME · 👀 BREAKOUT", out)
+        self.assertIsNotNone(state["strategies"]["prime"]["pending"])
+        self.assertIsNone(state["strategies"]["asia"]["pending"])
+
+    def test_asia_claims_when_prime_busy(self):
+        # Prime already has a pending; a 15:30 breakout (window
+        # reaches both sessions) falls to Asia.
+        t0 = w.parse_dt("2026-12-07T15:30:00+07:00") - timedelta(hours=10)
+        state = {
+            "last_bar": w.fmt_dt(t0 + timedelta(minutes=15 * 39)),
+            "strategies": {
+                "prime": self._slot(pending={
+                    "dir": 1, "strategy": "prime", "level": 3500.0,
+                    "atr": 5.0,
+                    "signal_time": "2026-12-07 14:00:00+07:00",
+                    "deadline": "2026-12-07 17:00:00+07:00",
+                    "disp_atr": None}),
+                "asia": self._slot(),
+            },
+        }
+        state, out, _ind = self._run(
+            [3620.0, 3630.0, 3630.0],
+            "2026-12-07T15:30:00+07:00", "2026-12-07T16:30:00+07:00",
+            state=state)
+        setups = [e for e in self._events() if e["type"] == "setup"]
+        self.assertEqual(len(setups), 1)
+        self.assertEqual(setups[0]["strategy"], "asia")
+        self.assertIsNotNone(state["strategies"]["prime"]["pending"])
+        self.assertIsNotNone(state["strategies"]["asia"]["pending"])
+
+    def test_window_reaches_session(self):
+        prime, asia = w.STRATEGIES["prime"], w.STRATEGIES["asia"]
+        at = lambda h, m=0: w.parse_dt(
+            f"2026-12-07T{h:02d}:{m:02d}:00+07:00")
+        self.assertTrue(w.window_reaches_session(at(15), prime))
+        self.assertFalse(w.window_reaches_session(at(14, 45), prime))
+        self.assertTrue(w.window_reaches_session(at(4), asia))
+        self.assertFalse(w.window_reaches_session(at(3, 45), asia))
+        self.assertFalse(w.window_reaches_session(at(15, 45), asia))
+        self.assertFalse(w.window_reaches_session(at(2), prime))
+        self.assertFalse(w.window_reaches_session(at(2), asia))
+
+    def test_shared_slot_asia_active_blocks_prime_entry(self):
+        state = {
+            "last_bar": "2026-12-07 17:45:00+07:00",
+            "strategies": {
+                "prime": self._slot(pending={
+                    "dir": 1, "strategy": "prime", "level": 3601.0,
+                    "atr": 5.0,
+                    "signal_time": "2026-12-07 17:45:00+07:00",
+                    "deadline": "2026-12-07 20:45:00+07:00",
+                    "disp_atr": None}),
+                "asia": self._slot(active={
+                    "dir": 1, "strategy": "asia", "entry": 3550.0,
+                    "stop": 3500.0, "target": 3700.0, "stop_dist": 50.0,
+                    "entry_time": "2026-12-07 09:00:00+07:00",
+                    "bars_held": 1, "ctx": None}),
+            },
+        }
+        out = self._hand_run([
+            ("2026-12-07T17:45:00+07:00", 3600, 3601, 3599, 3600),
+            ("2026-12-07T18:00:00+07:00", 3610, 3611, 3599.5, 3600.5),
+            ("2026-12-07T18:15:00+07:00", 3600, 3601, 3599, 3600),
+        ], state, "2026-12-07T18:30:00+07:00")
+        blocked = [e for e in self._events() if e["type"] == "blocked"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["strategy"], "prime")
+        self.assertEqual(blocked[0]["reason"], "slot_occupied")
+        self.assertEqual(blocked[0]["blocker"], "asia")
+        self.assertIn("🟢 PRIME · ⛔ NO TRADE", out)
+        self.assertIn("blocked — ASIA position open", out)
+        self.assertNotIn("ENTRY", out)
+        self.assertIsNone(state["strategies"]["prime"]["active"])
+        self.assertIsNotNone(state["strategies"]["asia"]["active"])
+
+    def test_shared_slot_prime_active_blocks_asia_entry(self):
+        state = {
+            "last_bar": "2026-12-07 09:45:00+07:00",
+            "strategies": {
+                "prime": self._slot(active={
+                    "dir": 1, "strategy": "prime", "entry": 3550.0,
+                    "stop": 3500.0, "target": 3700.0, "stop_dist": 50.0,
+                    "entry_time": "2026-12-06 20:00:00+07:00",
+                    "bars_held": 1, "ctx": None}),
+                "asia": self._slot(pending={
+                    "dir": 1, "strategy": "asia", "level": 3601.0,
+                    "atr": 5.0,
+                    "signal_time": "2026-12-07 09:45:00+07:00",
+                    "deadline": "2026-12-07 12:45:00+07:00",
+                    "disp_atr": None}),
+            },
+        }
+        out = self._hand_run([
+            ("2026-12-07T09:45:00+07:00", 3600, 3601, 3599, 3600),
+            ("2026-12-07T10:00:00+07:00", 3610, 3611, 3599.5, 3600.5),
+            ("2026-12-07T10:15:00+07:00", 3600, 3601, 3599, 3600),
+        ], state, "2026-12-07T10:30:00+07:00")
+        blocked = [e for e in self._events() if e["type"] == "blocked"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["strategy"], "asia")
+        self.assertEqual(blocked[0]["reason"], "slot_occupied")
+        self.assertEqual(blocked[0]["blocker"], "prime")
+        self.assertIn("blocked — PRIME position open", out)
+        self.assertNotIn("ENTRY", out)
+        self.assertIsNone(state["strategies"]["asia"]["active"])
+
+    def test_same_bar_exit_frees_slot(self):
+        state = {
+            "last_bar": "2026-12-07 17:45:00+07:00",
+            "strategies": {
+                "prime": self._slot(pending={
+                    "dir": 1, "strategy": "prime", "level": 3601.0,
+                    "atr": 5.0,
+                    "signal_time": "2026-12-07 17:45:00+07:00",
+                    "deadline": "2026-12-07 20:45:00+07:00",
+                    "disp_atr": None}),
+                "asia": self._slot(active={
+                    "dir": 1, "strategy": "asia", "entry": 3600.0,
+                    "stop": 3590.0, "target": 3650.0, "stop_dist": 10.0,
+                    "entry_time": "2026-12-07 15:00:00+07:00",
+                    "bars_held": 1, "ctx": None}),
+            },
+        }
+        out = self._hand_run([
+            ("2026-12-07T17:45:00+07:00", 3600, 3601, 3599, 3600),
+            # Asia stop hit and Prime retest touch on the same bar.
+            ("2026-12-07T18:00:00+07:00", 3605, 3606, 3589, 3600.5),
+            ("2026-12-07T18:15:00+07:00", 3600, 3601, 3599, 3600),
+        ], state, "2026-12-07T18:30:00+07:00")
+        types = [(e["type"], e["strategy"]) for e in self._events()]
+        self.assertIn(("exit", "asia"), types)
+        self.assertIn(("entry", "prime"), types)
+        self.assertNotIn("slot_occupied",
+                         [e.get("reason") for e in self._events()])
+        self.assertIsNotNone(state["strategies"]["prime"]["active"])
+        self.assertIsNone(state["strategies"]["asia"]["active"])
+
+    def test_old_format_state_migration(self):
+        p = Path(self.tmp.name) / "demo_state.json"
+        pending = {"dir": 1, "level": 3735.21, "atr": 8.36,
+                   "signal_time": "2026-12-11 18:30:00+07:00",
+                   "deadline": "2026-12-11 21:30:00+07:00",
+                   "disp_atr": 1.2}
+        active = {"dir": -1, "entry": 3700.0, "stop": 3710.0,
+                  "target": 3675.0, "stop_dist": 10.0,
+                  "entry_time": "2026-12-11 19:00:00+07:00",
+                  "bars_held": 2, "ctx": None}
+        p.write_text(json.dumps({"last_bar": "2026-12-11 19:30:00+07:00",
+                                 "pending": pending, "active": active}))
+        state = w.load_state()
+        self.assertEqual(state["last_bar"], "2026-12-11 19:30:00+07:00")
+        prime = state["strategies"]["prime"]
+        self.assertEqual(prime["pending"]["level"], 3735.21)
+        self.assertEqual(prime["active"]["entry"], 3700.0)
+        self.assertEqual(prime["pending"]["strategy"], "prime")
+        self.assertIsNone(state["strategies"]["asia"]["pending"])
+        self.assertIsNone(state["strategies"]["asia"]["active"])
+        # Corrupt state fails open to a fresh state, no crash.
+        p.write_text("{not json")
+        state = w.load_state()
+        self.assertIsNone(state["last_bar"])
+        self.assertIsNone(state["strategies"]["prime"]["active"])
+
+    def test_old_shape_active_exits_as_prime(self):
+        state = {"last_bar": "2026-12-07 17:45:00+07:00",
+                 "pending": None,
+                 "active": {"dir": 1, "entry": 3600.0, "stop": 3590.0,
+                            "target": 3610.0, "stop_dist": 10.0,
+                            "entry_time": "2026-12-07 17:00:00+07:00",
+                            "bars_held": 0, "ctx": None}}
+        self._hand_run([
+            ("2026-12-07T17:45:00+07:00", 3600, 3601, 3599, 3600),
+            ("2026-12-07T18:00:00+07:00", 3600, 3611, 3600, 3610),
+            ("2026-12-07T18:15:00+07:00", 3600, 3601, 3599, 3600),
+        ], state, "2026-12-07T18:30:00+07:00")
+        exits = [e for e in self._events() if e["type"] == "exit"]
+        self.assertEqual(len(exits), 1)
+        self.assertEqual(exits[0]["strategy"], "prime")
+        self.assertIsNone(state["strategies"]["prime"]["active"])
+
+    def test_catchup_replay_no_double_alert_or_entry(self):
+        state, out1, ind = self._run(
+            [3620.0, 3600.5, 3610.0, 3620.0, 3630.0],
+            "2026-12-07T10:00:00+07:00", "2026-12-07T12:00:00+07:00")
+        n_events = len(self._events())
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            _s, processed = w.advance_state(
+                ind, state, w.parse_dt("2026-12-07T12:15:00+07:00"),
+                "7989720061", True)
+        self.assertEqual(processed, 0)
+        self.assertEqual(len(self._events()), n_events)
+        self.assertNotIn("ENTRY", buf.getvalue())
+
+    def test_combined_daily_cap_counts_both_strategies(self):
+        sys.path.insert(0, str(HERE / "risk_gate"))
+        from check import check as gate_check
+        logp = Path(self.tmp.name) / "demo_paper_trades.jsonl"
+
+        def write_log(entries):
+            lines = []
+            for strat, t in entries:
+                lines.append(json.dumps(
+                    {"type": "entry", "strategy": strat, "time": t,
+                     "side": "LONG", "entry": 3600.0}))
+                lines.append(json.dumps(
+                    {"type": "exit", "strategy": strat, "time": t,
+                     "entry_time": t, "side": "LONG",
+                     "outcome": "target", "net_R": 0.1, "pnl_usd": 10}))
+            logp.write_text("\n".join(lines) + "\n")
+
+        order = {"symbol": "XAUUSD", "side": "buy", "volume": 0.2,
+                 "entry": 3600.0, "stop": 3595.0, "target": 3612.5,
+                 "time": "2026-12-07T12:00:00+07:00", "strategy": "asia"}
+        # Two entries today (one per strategy): Asia order passes,
+        # including the Asia session check.
+        write_log([("asia", "2026-12-07 07:15:00+07:00"),
+                   ("prime", "2026-12-07 08:00:00+07:00")])
+        res = gate_check([order], {}, paper_log=str(logp),
+                         today="2026-12-07")
+        self.assertEqual(res["results"][0]["verdict"], "PASS",
+                         res["results"][0]["reasons"])
+        # Third entry today across strategies: combined cap blocks.
+        write_log([("asia", "2026-12-07 07:15:00+07:00"),
+                   ("prime", "2026-12-07 08:00:00+07:00"),
+                   ("asia", "2026-12-07 10:00:00+07:00")])
+        res = gate_check([order], {}, paper_log=str(logp),
+                         today="2026-12-07")
+        self.assertEqual(res["results"][0]["verdict"], "BLOCK")
+        self.assertTrue(any("daily limit" in r
+                            for r in res["results"][0]["reasons"]))
+        # An untagged (Prime) order at midday is still session-blocked.
+        prime_order = dict(order)
+        del prime_order["strategy"]
+        write_log([])
+        res = gate_check([prime_order], {}, paper_log=str(logp),
+                         today="2026-12-07")
+        self.assertEqual(res["results"][0]["verdict"], "BLOCK")
+        self.assertTrue(any("prime" in r
+                            for r in res["results"][0]["reasons"]))
+
+    def test_trader_exit_matching_by_strategy(self):
+        import auto_trader as at
+        logp = Path(self.tmp.name) / "demo_paper_trades.jsonl"
+        t = "2026-12-07 10:00:00+07:00"
+        logp.write_text("\n".join(json.dumps(e) for e in [
+            {"type": "entry", "strategy": "prime", "time": t,
+             "side": "LONG", "entry": 3600.0},
+            {"type": "entry", "strategy": "asia", "time": t,
+             "side": "LONG", "entry": 3600.0},
+            {"type": "exit", "strategy": "prime", "time": t,
+             "entry_time": t, "outcome": "target"},
+            {"type": "exit", "strategy": "asia", "time": t,
+             "entry_time": t, "outcome": "timeout"},
+        ]) + "\n")
+        self.assertEqual(at.latest_exit_for(logp, t, "asia")["outcome"],
+                         "timeout")
+        self.assertEqual(at.latest_exit_for(logp, t, "prime")["outcome"],
+                         "target")
+        filtered = at.filtered_paper_log(logp, t, "asia")
+        try:
+            kept = [json.loads(l)
+                    for l in Path(filtered).read_text().splitlines()]
+        finally:
+            Path(filtered).unlink(missing_ok=True)
+        kept_entries = [e for e in kept if e["type"] == "entry"]
+        self.assertEqual(len(kept_entries), 1)
+        self.assertEqual(kept_entries[0]["strategy"], "prime")
+        # paper_actives accepts both state shapes.
+        self.assertIsNotNone(at.paper_actives(
+            {"active": {"entry_time": t}})["prime"])
+        actives = at.paper_actives({"strategies": {
+            "prime": {"active": None},
+            "asia": {"active": {"entry_time": t}}}})
+        self.assertIsNone(actives["prime"])
+        self.assertIsNotNone(actives["asia"])
+
+    def test_digest_reports_strategies_separately(self):
+        yesterday = (w.now_pp() - timedelta(days=1)).date()
+        d = yesterday.isoformat()
+        events = [
+            {"type": "setup", "strategy": "asia",
+             "time": f"{d} 10:00:00+07:00", "side": "LONG",
+             "level": 3601.0, "atr": 5.0},
+            {"type": "entry", "strategy": "asia",
+             "time": f"{d} 10:15:00+07:00", "side": "LONG",
+             "entry": 3600.5},
+            {"type": "exit", "strategy": "asia",
+             "time": f"{d} 11:00:00+07:00",
+             "entry_time": f"{d} 10:15:00+07:00", "side": "LONG",
+             "outcome": "stop", "net_R": -1.0, "pnl_usd": -100},
+            {"type": "setup", "strategy": "prime",
+             "time": f"{d} 20:00:00+07:00", "side": "LONG",
+             "level": 3601.0, "atr": 5.0},
+            {"type": "entry", "strategy": "prime",
+             "time": f"{d} 20:15:00+07:00", "side": "LONG",
+             "entry": 3600.5},
+            {"type": "exit", "strategy": "prime",
+             "time": f"{d} 21:00:00+07:00",
+             "entry_time": f"{d} 20:15:00+07:00", "side": "LONG",
+             "outcome": "target", "net_R": 1.0, "pnl_usd": 100},
+        ]
+        (Path(self.tmp.name) / "demo_paper_trades.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in events) + "\n")
+        text = w.demo_digest_text(w.empty_state())
+        self.assertIn("🟢 PRIME last session", text)
+        self.assertIn("🟡 ASIA last session", text)
+        self.assertIn("Combined last sessions: +0.00R", text)
+        self.assertIn("🟢 PRIME: 1 trades", text)
+        self.assertIn("🟡 ASIA: 1 trades", text)
+        self.assertIn("Combined: 2 trades", text)
+        # Gate counts Prime only, not the Asia experiment.
+        self.assertIn("1/40 trades", text)
+        self.assertIn("Target for real money (PRIME)", text)
+
+    def test_asia_alive_notes(self):
+        sent = []
+
+        def rec(text, chat_id=None, dry_run=False):
+            sent.append(text)
+            return True
+
+        mon7 = datetime(2026, 12, 7, 7, 0, tzinfo=w.PP)
+        text = daemon.maybe_alive_notes(mon7, dry_run=False, send_fn=rec)
+        self.assertIsNotNone(text)
+        self.assertIn("🟡 ASIA", text)
+        self.assertIn("Watching Asia session", text)
+        self.assertIn("Asia 07:00", text)
+        # Once only.
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 7, 7, 15, tzinfo=w.PP),
+            dry_run=False, send_fn=rec))
+        # Quiet Asia session: watcher ran through 15:45, no events.
+        (Path(self.tmp.name) / "demo_state.json").write_text(json.dumps(
+            {"last_bar": "2026-12-07 15:45:00+07:00",
+             "pending": None, "active": None}))
+        (Path(self.tmp.name) / "demo_paper_trades.jsonl").write_text("")
+        text = daemon.maybe_alive_notes(
+            datetime(2026, 12, 7, 16, 30, tzinfo=w.PP),
+            dry_run=False, send_fn=rec)
+        self.assertIsNotNone(text)
+        self.assertIn("🟡 ASIA", text)
+        self.assertIn("No Asia setups today", text)
+        self.assertIn("processed 36 bars", text)
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 7, 16, 45, tzinfo=w.PP),
+            dry_run=False, send_fn=rec))
+        # Prime start note still fires the same evening.
+        text = daemon.maybe_alive_notes(
+            datetime(2026, 12, 7, 18, 0, tzinfo=w.PP),
+            dry_run=False, send_fn=rec)
+        self.assertIsNotNone(text)
+        self.assertIn("🟢 PRIME", text)
+        self.assertEqual(len(sent), 3)
+
+    def test_trader_dry_run_asia_entry_tagged(self):
+        # End-to-end trader pass (mocked client, dry-run): an Asia
+        # paper entry passes the gate in Asia hours, is logged and
+        # alerted with the Asia tag, and is not re-traded next run.
+        import auto_trader as at
+        import io
+        from contextlib import redirect_stdout
+        cfg = Path(self.tmp.name) / "config_demo.json"
+        cfg.write_text(json.dumps({
+            "account_id": "30000281018", "chat_id": 7989720061,
+            "currency": "USD", "mode": "live", "risk_usd": 100,
+            "symbol": "XAUUSD", "warn_balance_multiple": 10}))
+        entry_time = "2026-12-07 10:00:00+07:00"
+        (Path(self.tmp.name) / "demo_state.json").write_text(json.dumps({
+            "last_bar": entry_time,
+            "strategies": {
+                "prime": {"pending": None, "active": None},
+                "asia": {"pending": None, "active": {
+                    "dir": 1, "strategy": "asia", "entry": 3600.0,
+                    "stop": 3595.0, "target": 3612.5, "stop_dist": 5.0,
+                    "entry_time": entry_time, "bars_held": 0,
+                    "ctx": None}},
+            }}))
+        (Path(self.tmp.name) / "demo_paper_trades.jsonl").write_text(
+            json.dumps({"type": "entry", "strategy": "asia",
+                        "time": entry_time, "side": "LONG",
+                        "entry": 3600.0, "stop": 3595.0,
+                        "target": 3612.5, "lots": 0.2,
+                        "level": 3601.0}) + "\n")
+
+        class FakeClient:
+            account_id = "30000281018"
+
+            def __init__(self, creds=None):
+                pass
+
+            def get_snapshot(self):
+                return 200, {"account_state": {"balance": "2000"},
+                             "positions": []}
+
+        orig_client, orig_creds = at.ExnessClient, at.load_credentials
+        at.ExnessClient = FakeClient
+        at.load_credentials = lambda p=None: {}
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = at.main(["--config", str(cfg), "--tag", "demo",
+                              "--dry-run", "--print-only"])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("🟡 ASIA · 🤖 DRY-RUN would place LONG", out)
+            tlog = [json.loads(l) for l in
+                    (Path(self.tmp.name)
+                     / "auto_trades_demo.jsonl").read_text().splitlines()]
+            self.assertEqual(tlog[-1]["action"], "would_place")
+            self.assertEqual(tlog[-1]["strategy"], "asia")
+            tstate = json.loads((Path(self.tmp.name)
+                                 / "trader_state_demo.json").read_text())
+            self.assertEqual(tstate["last_entry_strategy"], "asia")
+            self.assertEqual(tstate["last_entry_time"], entry_time)
+            # Second run: same entry is seen, not re-traded.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = at.main(["--config", str(cfg), "--tag", "demo",
+                              "--dry-run", "--print-only"])
+            self.assertEqual(rc, 0)
+            self.assertIn("no new paper entry", buf.getvalue())
+        finally:
+            at.ExnessClient, at.load_credentials = orig_client, orig_creds
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -5,9 +5,10 @@ Replaces the Muse cron (xau-demo-trader, every 15 min) with a
 long-running process on the phone. Every 15 minutes, aligned to M15 bar
 closes, it runs one watcher check then one demo-trader check, exactly
 as the cron did:
-  1. exness_watcher.py -- prime hours 17:45-00:15 Mon-Fri evenings
-     (00:00-00:15 Tue-Sat tail closes the 23:45 bar); outside that
-     window the watcher skips without spending an API call.
+  1. exness_watcher.py -- Mon-Fri all day plus the Sat 00:00-05:15
+     tail (Prime entries 18:00-24:00, Asia entries 07:00-16:00,
+     setups/exits outside those hours); weekend daytime the watcher
+     skips without spending an API call.
   2. auto_trader.py --config config_demo.json --tag demo -- places a
      DEMO order only when a new demo entry appears (risk gate on).
 
@@ -71,10 +72,12 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.0.1-homedroid"
+VERSION = "1.1.0-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
+          "strategies": {"prime": {"pending": None, "active": None},
+                         "asia": {"pending": None, "active": None}},
           "state_version": None, "state_updated_at": None,
           "digest_date": None,
           "mode": "live", "version": VERSION,
@@ -90,10 +93,17 @@ def read_state_for_health():
     p = data_dir() / "demo_state.json"
     try:
         with open(p) as f:
-            s = json.load(f)
+            s = watcher.normalize_state(json.load(f))
         STATUS["last_bar"] = s.get("last_bar")
-        STATUS["pending"] = bool(s.get("pending"))
-        STATUS["active"] = bool(s.get("active"))
+        STATUS["strategies"] = {
+            tag: {"pending": bool(s["strategies"][tag].get("pending")),
+                  "active": bool(s["strategies"][tag].get("active"))}
+            for tag in watcher.STRATEGY_ORDER}
+        # Top-level booleans kept for the watchdog: any strategy.
+        STATUS["pending"] = any(v["pending"]
+                                for v in STATUS["strategies"].values())
+        STATUS["active"] = any(v["active"]
+                               for v in STATUS["strategies"].values())
         STATUS["state_version"] = _state_version(data_dir())
         import hashlib as _hl
         STATUS["state_updated_at"] = datetime.fromtimestamp(
@@ -191,9 +201,12 @@ def run_digest(dry_run=False):
 # rule, watcher, trader and morning digest are untouched.
 # Prime here is the entry prime: Mon-Fri 18:00-24:00, plus the
 # Tue-Sat 00:00-00:15 tail (which belongs to the previous evening).
-# The quiet note is only sent in the 00:15-02:00 window after prime
-# ends, so a late restart does not send a stale note just before the
-# 08:00 digest (which covers the night).
+# The Prime quiet note is only sent in the 00:15-02:00 window after
+# prime ends, so a late restart does not send a stale note just
+# before the 08:00 digest (which covers the night). Asia mirrors it:
+# start note on the first run in Mon-Fri 07:00-16:00, quiet note in
+# the 16:15-18:00 window if the session had zero Asia events and
+# the watcher ran through 15:45. Notes are strategy-tagged.
 # ---------------------------------------------------------------------------
 
 ALIVE_NOTES_FILE = "alive_notes.json"
@@ -205,14 +218,27 @@ def alive_notes_path():
 
 
 def load_alive_notes():
-    """Fail-open: a missing or corrupt file means 'nothing sent yet'."""
+    """Fail-open: a missing or corrupt file means 'nothing sent yet'.
+    Current shape: {prime: {date, start_sent, quiet_sent},
+                    asia: {date, start_sent, quiet_sent}}.
+    The pre-Asia shape {evening, prime_start_sent, quiet_sent} maps
+    to Prime, so a redeploy mid-evening does not resend its note."""
     p = alive_notes_path()
     try:
         with open(p) as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        if not isinstance(d, dict):
+            return {}
     except (OSError, ValueError):
         return {}
+    if "evening" in d and "prime" not in d:
+        d = {"prime": {"date": d.get("evening"),
+                       "start_sent": bool(d.get("prime_start_sent")),
+                       "quiet_sent": bool(d.get("quiet_sent"))}}
+    for tag in ("prime", "asia"):
+        if not isinstance(d.get(tag), dict):
+            d[tag] = {}
+    return d
 
 
 def save_alive_notes(notes):
@@ -240,26 +266,44 @@ def is_in_prime(dt):
     return evening_date_for(dt) is not None
 
 
+def asia_date_for(dt):
+    """Today's date if dt is inside the Asia session (Mon-Fri
+    07:00-16:00), else None."""
+    if dt.weekday() <= 4 and 7 <= dt.hour < 16:
+        return dt.date()
+    return None
+
+
 def prime_start_text():
     strat = watcher.BOT_MEMORY.get("strategy", {}) if watcher.BOT_MEMORY else {}
     name = strat.get("name", "v13")
-    text = f"👀 Watching tonight — {name} retest-{watcher.RETEST_WINDOW}"
+    text = f"🟢 PRIME · 👀 Watching tonight — {name} retest-{watcher.RETEST_WINDOW}"
     brain = watcher.BOT_MEMORY.get("version") if watcher.BOT_MEMORY else None
     if brain:
         text += f" · brain v{brain}"
     return text + " · prime 18:00–24:00"
 
 
-def count_evening_events(evening):
-    """Setups/entries/exits/USD-bias blocks logged in the evening
-    window [D 18:00, D+1 00:15]. Missing/corrupt log counts as 0."""
-    start = datetime(evening.year, evening.month, evening.day, 18, 0,
-                     tzinfo=PP)
-    end = start + timedelta(hours=6, minutes=15)
+def asia_start_text():
+    strat = watcher.BOT_MEMORY.get("strategy", {}) if watcher.BOT_MEMORY else {}
+    name = strat.get("name", "v13")
+    text = f"🟡 ASIA · 👀 Watching Asia session — {name} retest-{watcher.RETEST_WINDOW}"
+    brain = watcher.BOT_MEMORY.get("version") if watcher.BOT_MEMORY else None
+    if brain:
+        text += f" · brain v{brain}"
+    return text + " · Asia 07:00–16:00"
+
+
+def count_session_events(tag, start, end):
+    """Setups/entries/exits/blocks logged for one strategy in
+    [start, end]. Untagged historical events are Prime. Missing or
+    corrupt log counts as 0."""
     n = 0
     try:
         for ev in watcher.load_events():
             if ev.get("type") in ("setup", "entry", "exit", "blocked"):
+                if str(ev.get("strategy", "prime")) != tag:
+                    continue
                 t = ev.get("_t")
                 if t is not None and start <= t <= end:
                     n += 1
@@ -268,10 +312,28 @@ def count_evening_events(evening):
     return n
 
 
-def bars_processed(evening):
-    """M15 bars processed in the evening window [D 18:00, D+1 00:15],
-    from the state's last_bar. None if last_bar is missing,
-    unparseable, or before the evening start."""
+def count_evening_events(evening):
+    """Prime setups/entries/exits/blocks for the evening. Setups can
+    form from 15:00 (retest window reaching prime), so the count
+    window is [D 15:00, D+1 00:15]."""
+    start = datetime(evening.year, evening.month, evening.day, 15, 0,
+                     tzinfo=PP)
+    end = datetime(evening.year, evening.month, evening.day, 18, 0,
+                   tzinfo=PP) + timedelta(hours=6, minutes=15)
+    return count_session_events("prime", start, end)
+
+
+def count_asia_events(day):
+    """Asia setups/entries/exits/blocks in [D 04:00, D 16:15]
+    (setups can form from 04:00)."""
+    start = datetime(day.year, day.month, day.day, 4, 0, tzinfo=PP)
+    end = datetime(day.year, day.month, day.day, 16, 15, tzinfo=PP)
+    return count_session_events("asia", start, end)
+
+
+def _bars_processed_window(start, end):
+    """M15 bars processed in [start, end], from the state's last_bar.
+    None if last_bar is missing, unparseable, or before start."""
     try:
         last = watcher.load_state().get("last_bar")
         if not last:
@@ -279,13 +341,36 @@ def bars_processed(evening):
         last_dt = watcher.parse_dt(last)
     except Exception:
         return None
-    start = datetime(evening.year, evening.month, evening.day, 18, 0,
-                     tzinfo=PP)
-    end = start + timedelta(hours=6, minutes=15)
     if last_dt < start:
         return None
     capped = min(last_dt, end)
     return int((capped - start).total_seconds() // 900) + 1
+
+
+def bars_processed(evening):
+    """M15 bars processed in the evening window [D 18:00, D+1 00:15]."""
+    start = datetime(evening.year, evening.month, evening.day, 18, 0,
+                     tzinfo=PP)
+    return _bars_processed_window(start, start + timedelta(hours=6,
+                                                           minutes=15))
+
+
+def asia_bars_processed(day):
+    """M15 bars processed in the Asia session [D 07:00, D 15:45]."""
+    start = datetime(day.year, day.month, day.day, 7, 0, tzinfo=PP)
+    end = datetime(day.year, day.month, day.day, 15, 45, tzinfo=PP)
+    return _bars_processed_window(start, end)
+
+
+def _ran_through(moment):
+    """True if the watcher processed bars through at least `moment`."""
+    try:
+        last = watcher.load_state().get("last_bar")
+        if not last:
+            return False
+        return watcher.parse_dt(last) >= moment
+    except Exception:
+        return False
 
 
 def bot_ran_through_evening(evening):
@@ -293,77 +378,114 @@ def bot_ran_through_evening(evening):
     the evening -- i.e. it was alive at the end of prime, not dead
     mid-evening. Guards the quiet note against a misleading 'ran
     fine' when the bot actually stopped earlier."""
-    try:
-        last = watcher.load_state().get("last_bar")
-        if not last:
-            return False
-        last_dt = watcher.parse_dt(last)
-    except Exception:
-        return False
-    return last_dt >= datetime(evening.year, evening.month, evening.day,
-                               23, 45, tzinfo=PP)
+    return _ran_through(datetime(evening.year, evening.month,
+                                 evening.day, 23, 45, tzinfo=PP))
+
+
+def bot_ran_through_asia(day):
+    """True if the watcher processed bars through at least 15:45,
+    the last Asia-session bar."""
+    return _ran_through(datetime(day.year, day.month, day.day,
+                                 15, 45, tzinfo=PP))
 
 
 def maybe_alive_notes(now, dry_run=False, send_fn=None):
-    """Send the prime-start / end-of-prime quiet notes when due.
-    Called once per loop iteration (after run_check). Returns the text
-    sent (or that would be sent in dry-run), else None. Never raises:
-    any failure is logged and the daemon keeps running. send_fn is a
-    test seam: (text, chat_id=..., dry_run=...) -> bool."""
+    """Send the session-start / end-of-session quiet notes when due,
+    per strategy (Prime evening, Asia daytime), tagged. Called once
+    per loop iteration (after run_check). Returns the first text sent
+    (or that would be sent in dry-run), else None. Never raises: any
+    failure is logged and the daemon keeps running. send_fn is a test
+    seam: (text, chat_id=..., dry_run=...) -> bool. Dry-run never
+    persists, so testing never consumes a real note."""
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "7989720061")
     send = send_fn or send_telegram
+    sent_texts = []
     try:
         notes = load_alive_notes()
-        if is_in_prime(now):
-            ev = evening_date_for(now)
-            evs = ev.isoformat()
-            if notes.get("evening") != evs:
-                notes = {"evening": evs, "prime_start_sent": False,
-                         "quiet_sent": False}
-            if not notes.get("prime_start_sent"):
-                text = prime_start_text()
-                ok = send(text, chat_id=chat_id, dry_run=dry_run)
-                if dry_run:
-                    return text
-                if ok:
-                    notes["prime_start_sent"] = True
-                    save_alive_notes(notes)
-                    log(f"alive note sent: {text}")
-                    return text
+
+        def persist():
+            if not dry_run:
+                save_alive_notes(notes)
+
+        def start_note(tag, session_date, text):
+            slot = notes.setdefault(tag, {})
+            if slot.get("date") != session_date.isoformat():
+                slot.clear()
+                slot.update({"date": session_date.isoformat(),
+                             "start_sent": False, "quiet_sent": False})
+                # Not persisted yet: a failed send must leave no
+                # trace, so the next run retries from scratch.
+            if slot.get("start_sent"):
+                return
+            ok = send(text, chat_id=chat_id, dry_run=dry_run)
+            if dry_run:
+                sent_texts.append(text)
+                return
+            if ok:
+                slot["start_sent"] = True
+                persist()
+                log(f"alive note sent: {text}")
+                sent_texts.append(text)
+            else:
                 log("alive note send failed (will retry next run)")
-                return None
-            return None
-        # Outside prime: the evening may just have ended. Only consider
-        # the quiet note in the 00:15-02:00 window after prime ends.
+
+        def quiet_note(tag, session_date, quiet, bars, text):
+            slot = notes.get(tag) or {}
+            if slot.get("date") != session_date.isoformat():
+                return
+            if slot.get("quiet_sent"):
+                return
+            if not quiet:
+                # Resolve the session (do not re-evaluate) once decided.
+                slot["quiet_sent"] = True
+                persist()
+                return
+            ok = send(text, chat_id=chat_id, dry_run=dry_run)
+            if dry_run:
+                sent_texts.append(text)
+                return
+            if ok:
+                slot["quiet_sent"] = True
+                persist()
+                log(f"alive note sent: {text}")
+                sent_texts.append(text)
+            else:
+                log("alive note send failed (will retry next run)")
+
+        # Asia session start / quiet-end (quiet window 16:15-18:00,
+        # before the Prime start note).
+        asia_day = asia_date_for(now)
+        if asia_day is not None:
+            start_note("asia", asia_day, asia_start_text())
         mins = now.hour * 60 + now.minute
+        if now.weekday() <= 4 and 16 * 60 + 15 <= mins < 18 * 60:
+            day = now.date()
+            n = asia_bars_processed(day)
+            quiet_note(
+                "asia", day,
+                bot_ran_through_asia(day) and count_asia_events(day) == 0,
+                n,
+                "🟡 ASIA · 🌙 No Asia setups today — bot ran fine"
+                + (f", processed {n} bars." if n else "."))
+
+        # Prime evening start / quiet-end (quiet window 00:15-02:00
+        # after prime ends, as before).
+        if is_in_prime(now):
+            start_note("prime", evening_date_for(now), prime_start_text())
         if 15 <= mins < QUIET_NOTE_CUTOFF_MINUTES:
             ev = (now - timedelta(days=1)).date()
-            evs = ev.isoformat()
-            if notes.get("evening") == evs and not notes.get("quiet_sent"):
-                # Resolve the evening (do not re-evaluate) once decided.
-                notes["quiet_sent"] = True
-                if (bot_ran_through_evening(ev)
-                        and count_evening_events(ev) == 0):
-                    n = bars_processed(ev)
-                    text = ("🌙 No setups tonight — bot ran fine"
-                            + (f", processed {n} bars." if n else "."))
-                    ok = send(text, chat_id=chat_id, dry_run=dry_run)
-                    if dry_run:
-                        return text
-                    if ok:
-                        save_alive_notes(notes)
-                        log(f"alive note sent: {text}")
-                        return text
-                    # Send failed: un-resolve so the next run retries.
-                    notes["quiet_sent"] = False
-                    log("alive note send failed (will retry next run)")
-                    return None
-                save_alive_notes(notes)
-        return None
+            n = bars_processed(ev)
+            quiet_note(
+                "prime", ev,
+                bot_ran_through_evening(ev)
+                and count_evening_events(ev) == 0,
+                n,
+                "🟢 PRIME · 🌙 No setups tonight — bot ran fine"
+                + (f", processed {n} bars." if n else "."))
+        return sent_texts[0] if sent_texts else None
     except Exception as e:
         log(f"alive notes failed (non-fatal): {type(e).__name__}: {e}")
-        return None
-
+        return sent_texts[0] if sent_texts else None
 
 def next_quarter_hour(now):
     """Next M15 boundary after now (Phnom Penh time)."""

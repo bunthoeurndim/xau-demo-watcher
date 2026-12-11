@@ -32,7 +32,9 @@ What blocks an order:
   risk          |entry - stop| x volume x 100 over max_risk_usd ($100)
   stop          stop distance under min_stop_usd ($2/oz)
   reward        |target - entry| under min_rr x stop distance (1:2)
-  prime         entry bar outside prime hours (Mon-Fri 18:00-23:00 Phnom Penh)
+  prime         entry bar outside its strategy session (Prime Mon-Fri
+                18:00-23:00, Asia Mon-Fri 07:00-16:00 Phnom Penh;
+                order field "strategy", default prime)
   position      a trade is already open (paper log or portfolio), or a second
                 order in the same batch
   daily limit   more than max_orders_per_day (3) placed today
@@ -154,7 +156,7 @@ def paper_log_state(path, today):
     entries_today = 0
     if not path or not os.path.exists(path):
         return open_entry, today_pnl, entries_today
-    entries = {}  # entry_time -> entry event
+    entries = {}  # (entry_time, strategy) -> entry event
     closed = set()
     with open(path, encoding="utf-8") as fh:
         for line in fh:
@@ -167,12 +169,16 @@ def paper_log_state(path, today):
                 continue
             kind = ev.get("type")
             when = parse_time(ev.get("time"))
+            # Untagged historical events are Prime. Daily counts and
+            # P&L combine both strategies (combined caps); the open
+            # check is the shared one-position slot.
+            strategy = str(ev.get("strategy", "prime"))
             if kind == "entry":
-                entries[str(ev.get("time"))] = ev
+                entries[(str(ev.get("time")), strategy)] = ev
                 if when and when.date().isoformat() == today:
                     entries_today += 1
             elif kind == "exit":
-                closed.add(str(ev.get("entry_time")))
+                closed.add((str(ev.get("entry_time")), strategy))
                 if when and when.date().isoformat() == today:
                     today_pnl += _f(ev.get("pnl_usd")) or 0.0
     for key, ev in entries.items():
@@ -296,16 +302,32 @@ def check(orders, cfg, portfolio=None, state=None, today=None,
                                % (_num(reward_dist), _num(stop_dist),
                                   reward_dist / stop_dist if stop_dist else 0, rr))
 
-        # prime hours: Mon-Fri, entry bar 18:00-23:00 Phnom Penh
+        # session hours: Mon-Fri. Prime entries 18:00-23:00 Phnom Penh
+        # (unchanged); Asia strategy entries 07:00-16:00. The order's
+        # "strategy" field selects the window (default prime, so
+        # untagged orders keep the original prime-only check).
         if when is not None and prime_start is not None and prime_end is not None:
+            strategy = str(o.get("strategy", "prime")).lower()
+            if strategy == "asia":
+                sess_start, sess_end, sess_name = 7 * 60, 16 * 60, "Asia hours"
+                sess_text = "07:00-16:00"
+            else:
+                sess_start, sess_end, sess_name = prime_start, prime_end, "prime hours"
+                sess_text = "%s-%s" % (c.get("prime_start"), c.get("prime_end"))
             if when.weekday() > 4:
-                reasons.append("prime: %s is a %s, prime hours are Mon-Fri"
-                               % (when.date().isoformat(), when.strftime("%A")))
+                reasons.append("prime: %s is a %s, %s are Mon-Fri"
+                               % (when.date().isoformat(), when.strftime("%A"),
+                                  sess_name))
             else:
                 minutes = when.hour * 60 + when.minute
-                if not (prime_start <= minutes <= prime_end):
-                    reasons.append("prime: entry bar %s is outside prime hours %s-%s Phnom Penh"
-                                   % (when.strftime("%H:%M"), c.get("prime_start"), c.get("prime_end")))
+                # Asia session is [07:00, 16:00): a 16:00 bar is
+                # outside. Prime keeps its original inclusive end.
+                in_sess = (sess_start <= minutes < sess_end) if strategy == "asia" \
+                    else (sess_start <= minutes <= sess_end)
+                if not in_sess:
+                    reasons.append("prime: entry bar %s is outside %s %s Phnom Penh"
+                                   % (when.strftime("%H:%M"), sess_name,
+                                      sess_text))
         elif o.get("time") is None:
             warns.append("no time given: prime-hours check skipped")
 
