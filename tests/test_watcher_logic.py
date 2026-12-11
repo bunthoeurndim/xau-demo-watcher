@@ -381,7 +381,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.0")
+        self.assertEqual(m.get("version"), "1.1.1")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -419,8 +419,9 @@ class TestIntelligentBot(unittest.TestCase):
 
 class TestAliveNotes(unittest.TestCase):
     """Alive-note heartbeat: prime-start note once per evening, and
-    one end-of-prime quiet note only on a fully quiet night that the
-    bot ran through. State lives in DATA_DIR/alive_notes.json."""
+    one end-of-session recap after EVERY session per strategy
+    (quiet sessions keep the bars-processed alive proof). State
+    lives in DATA_DIR/alive_notes.json."""
 
     # Monday 2026-12-07 is the prime evening; Tuesday 2026-12-08
     # 00:30 is the first loop run after it ends.
@@ -448,6 +449,19 @@ class TestAliveNotes(unittest.TestCase):
     def write_log(self, events):
         p = Path(self.tmp.name) / "demo_paper_trades.jsonl"
         p.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    def write_notes(self, notes):
+        p = Path(self.tmp.name) / "alive_notes.json"
+        p.write_text(json.dumps(notes))
+
+    def write_state_full(self, last_bar, prime_active=None,
+                         asia_active=None):
+        p = Path(self.tmp.name) / "demo_state.json"
+        p.write_text(json.dumps({
+            "last_bar": last_bar,
+            "strategies": {
+                "prime": {"pending": None, "active": prime_active},
+                "asia": {"pending": None, "active": asia_active}}}))
 
     def prime_start(self, when=None):
         return daemon.maybe_alive_notes(
@@ -480,7 +494,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.0", text)
+        self.assertIn("brain v1.1.1", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -497,46 +511,58 @@ class TestAliveNotes(unittest.TestCase):
             datetime(2026, 12, 7, 18, 30, tzinfo=w.PP)))
         self.assertEqual(len(self.sent), 1)
 
-    def test_quiet_note_on_quiet_night(self):
+    def test_quiet_recap_on_quiet_night(self):
         self.prime_start()
         self.write_state("2026-12-08 00:15:00+07:00")
         self.write_log([])  # no events at all
         text = daemon.maybe_alive_notes(self.TUE_0030, dry_run=False,
                                         send_fn=self.rec)
         self.assertIsNotNone(text)
+        self.assertIn("🟢 PRIME · Session recap — Mon Dec 7", text)
         self.assertIn("No setups tonight", text)
         self.assertIn("ran fine", text)
         self.assertIn("processed 26 bars", text)
         self.assertEqual(len(self.sent), 2)
-        # Second run after prime must not resend.
+        # Second run after prime must not resend (once per session,
+        # across restarts: state is re-read from disk each call).
         self.assertIsNone(daemon.maybe_alive_notes(
             datetime(2026, 12, 8, 0, 45, tzinfo=w.PP), dry_run=False,
             send_fn=self.rec))
         self.assertEqual(len(self.sent), 2)
 
-    def test_quiet_note_skipped_when_night_had_setup(self):
+    def test_recap_when_night_had_setup(self):
+        # Recaps send after EVERY session now, not only quiet ones.
         self.prime_start()
         self.write_state("2026-12-08 00:15:00+07:00")
         self.write_log([{"type": "setup", "time": "2026-12-07 20:00:00+07:00",
                          "side": "LONG", "level": 3790.0, "atr": 9.2}])
-        self.assertIsNone(daemon.maybe_alive_notes(
-            self.TUE_0030, dry_run=False, send_fn=self.rec))
-        self.assertEqual(len(self.sent), 1)  # only the prime-start note
-        # Resolved: must not send on later runs either.
+        text = daemon.maybe_alive_notes(self.TUE_0030, dry_run=False,
+                                        send_fn=self.rec)
+        self.assertIsNotNone(text)
+        self.assertIn("Session recap — Mon Dec 7", text)
+        self.assertIn("Setups: 1 · Trades: 0 · Blocked: 0 · Expired: 0",
+                      text)
+        self.assertIn("Still waiting at session end: 1", text)
+        self.assertIn("Net: 0.00R ($0) — no trade taken", text)
+        self.assertEqual(len(self.sent), 2)
+        # Once only: later runs in the window must not resend.
         self.assertIsNone(daemon.maybe_alive_notes(
             datetime(2026, 12, 8, 0, 45, tzinfo=w.PP), dry_run=False,
             send_fn=self.rec))
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.sent), 2)
 
-    def test_quiet_note_skipped_when_bot_died_mid_evening(self):
+    def test_quiet_recap_when_bot_died_mid_evening(self):
         self.prime_start()
-        # Last bar 19:45 -- the bot stopped mid-evening, so "ran fine"
-        # would be misleading even though no events were logged.
+        # Last bar 19:45 -- the bot stopped mid-evening, so the recap
+        # must not claim "ran fine" even though no events were logged.
         self.write_state("2026-12-07 19:45:00+07:00")
         self.write_log([])
-        self.assertIsNone(daemon.maybe_alive_notes(
-            self.TUE_0030, dry_run=False, send_fn=self.rec))
-        self.assertEqual(len(self.sent), 1)
+        text = daemon.maybe_alive_notes(self.TUE_0030, dry_run=False,
+                                        send_fn=self.rec)
+        self.assertIsNotNone(text)
+        self.assertIn("No setups tonight", text)
+        self.assertNotIn("ran fine", text)
+        self.assertIn("did not run through session end", text)
 
     def test_corrupt_state_file_fails_open(self):
         (Path(self.tmp.name) / "alive_notes.json").write_text("{not json")
@@ -622,6 +648,283 @@ class TestAliveNotes(unittest.TestCase):
              "side": "LONG", "level": 3790.0},
         ])
         self.assertEqual(daemon.count_evening_events(ev), 2)
+
+    def test_prime_recap_tonight_shape_migration_due(self):
+        # Fri Dec 11 session, pre-recap state shape: start note sent,
+        # no end-of-session note yet. New code first running inside
+        # Sat 00:15-02:00 must send tonight's recap.
+        self.write_notes({"prime": {"date": "2026-12-11",
+                                     "start_sent": True,
+                                     "quiet_sent": False},
+                          "asia": {}})
+        self.write_state("2026-12-12 00:15:00+07:00")
+        self.write_log([
+            {"type": "setup", "time": "2026-12-11 15:00:00+07:00",
+             "side": "LONG", "level": 3702.76, "atr": 10.56},
+            {"type": "retest_expired",
+             "time": "2026-12-11 18:15:00+07:00",
+             "side": "LONG", "level": 3702.76},
+            {"type": "setup", "time": "2026-12-11 18:30:00+07:00",
+             "side": "LONG", "level": 3735.21, "atr": 8.36},
+            {"type": "blocked", "time": "2026-12-11 18:45:00+07:00",
+             "side": "LONG", "reason": "usd_bias", "entry": 3737.17,
+             "level": 3735.21},
+            # Asia-tagged setup in the 15:00-16:00 overlap: the tag
+            # keeps it out of the Prime recap (no double counting).
+            {"type": "setup", "strategy": "asia",
+             "time": "2026-12-11 15:30:00+07:00",
+             "side": "SHORT", "level": 3690.0, "atr": 8.0},
+        ])
+        sat_0030 = datetime(2026, 12, 12, 0, 30, tzinfo=w.PP)
+        text = daemon.maybe_alive_notes(sat_0030, dry_run=False,
+                                        send_fn=self.rec)
+        self.assertEqual(
+            text,
+            "🟢 PRIME · Session recap — Fri Dec 11\n"
+            "Setups: 2 · Trades: 0 · Blocked: 1 (dollar filter) · "
+            "Expired: 1\n"
+            "Net: 0.00R ($0) — no trade taken")
+        notes = json.loads((Path(self.tmp.name)
+                            / "alive_notes.json").read_text())
+        self.assertEqual(notes["prime"]["recap_date"], "2026-12-11")
+        # Once per session, across restarts.
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 12, 0, 45, tzinfo=w.PP),
+            dry_run=False, send_fn=self.rec))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_migration_quiet_note_already_sent_not_resent(self):
+        # Old code already sent the quiet note (quiet_sent + quiet
+        # session + ran through): migration must not resend a recap.
+        self.write_notes({"prime": {"date": "2026-12-07",
+                                     "start_sent": True,
+                                     "quiet_sent": True},
+                          "asia": {}})
+        self.write_state("2026-12-08 00:15:00+07:00")
+        self.write_log([])
+        self.assertIsNone(daemon.maybe_alive_notes(
+            self.TUE_0030, dry_run=False, send_fn=self.rec))
+        self.assertEqual(len(self.sent), 0)
+        notes = json.loads((Path(self.tmp.name)
+                            / "alive_notes.json").read_text())
+        self.assertEqual(notes["prime"]["recap_date"], "2026-12-07")
+
+    def test_migration_resolved_nonquiet_still_recaps(self):
+        # Old code set quiet_sent to resolve a NON-quiet session
+        # without sending anything: the recap is still due.
+        self.write_notes({"prime": {"date": "2026-12-07",
+                                     "start_sent": True,
+                                     "quiet_sent": True},
+                          "asia": {}})
+        self.write_state("2026-12-08 00:15:00+07:00")
+        self.write_log([{"type": "setup",
+                         "time": "2026-12-07 20:00:00+07:00",
+                         "side": "LONG", "level": 3790.0, "atr": 9.2}])
+        text = daemon.maybe_alive_notes(self.TUE_0030, dry_run=False,
+                                        send_fn=self.rec)
+        self.assertIsNotNone(text)
+        self.assertIn("Session recap — Mon Dec 7", text)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_prime_recap_closed_trade_net(self):
+        self.prime_start()
+        self.write_state("2026-12-08 00:15:00+07:00")
+        self.write_log([
+            {"type": "setup", "time": "2026-12-07 20:15:00+07:00",
+             "side": "LONG", "level": 3791.13, "atr": 11.19},
+            {"type": "entry", "time": "2026-12-07 20:30:00+07:00",
+             "side": "LONG", "entry": 3784.11, "stop": 3772.91,
+             "target": 3812.08, "lots": 0.08, "level": 3791.13},
+            {"type": "exit", "time": "2026-12-07 20:45:00+07:00",
+             "side": "LONG", "outcome": "stop", "exit_price": 3772.91,
+             "net_R": -1.03, "pnl_usd": -103, "entry": 3784.11,
+             "entry_time": "2026-12-07 20:30:00+07:00"},
+        ])
+        text = daemon.maybe_alive_notes(self.TUE_0030, dry_run=False,
+                                        send_fn=self.rec)
+        self.assertIn("Setups: 1 · Trades: 1 · Blocked: 0 · Expired: 0",
+                      text)
+        self.assertIn("• LONG 20:30 @ $3,784.11 → exit 20:45, "
+                      "stop hit, -1.03R (-103$)", text)
+        self.assertIn("Net: -1.03R (-103$)", text)
+
+    def test_prime_recap_open_trade_excluded_from_net(self):
+        self.prime_start()
+        self.write_state_full(
+            "2026-12-08 00:15:00+07:00",
+            prime_active={"dir": 1, "strategy": "prime",
+                          "entry": 3800.0, "stop": 3790.0,
+                          "target": 3825.0, "stop_dist": 10.0,
+                          "entry_time": "2026-12-07 23:30:00+07:00",
+                          "bars_held": 2, "ctx": None})
+        self.write_log([
+            {"type": "setup", "time": "2026-12-07 22:15:00+07:00",
+             "side": "LONG", "level": 3795.0, "atr": 10.0},
+            {"type": "entry", "time": "2026-12-07 23:30:00+07:00",
+             "side": "LONG", "entry": 3800.0, "stop": 3790.0,
+             "target": 3825.0, "lots": 0.1, "level": 3795.0},
+        ])
+        text = daemon.maybe_alive_notes(self.TUE_0030, dry_run=False,
+                                        send_fn=self.rec)
+        self.assertIn("Trades: 1", text)
+        self.assertIn("• Still open: LONG 23:30 @ $3,800.00 · "
+                      "stop $3,790.00 · target $3,825.00 (not in net)",
+                      text)
+        self.assertIn("Net: 0.00R ($0) — trade still open", text)
+
+    def test_prime_recap_exit_after_window_not_in_net(self):
+        # Exit at 00:00 is outside [15:00, 24:00): it belongs to no
+        # recap (exit alert only), so net stays 0.
+        self.prime_start()
+        self.write_state("2026-12-08 00:15:00+07:00")
+        self.write_log([
+            {"type": "setup", "time": "2026-12-07 23:00:00+07:00",
+             "side": "LONG", "level": 3795.0, "atr": 10.0},
+            {"type": "entry", "time": "2026-12-07 23:45:00+07:00",
+             "side": "LONG", "entry": 3800.0, "stop": 3790.0,
+             "target": 3825.0, "lots": 0.1, "level": 3795.0},
+            {"type": "exit", "time": "2026-12-08 00:00:00+07:00",
+             "side": "LONG", "outcome": "target",
+             "exit_price": 3825.0, "net_R": 2.47, "pnl_usd": 247,
+             "entry": 3800.0,
+             "entry_time": "2026-12-07 23:45:00+07:00"},
+        ])
+        text = daemon.maybe_alive_notes(self.TUE_0030, dry_run=False,
+                                        send_fn=self.rec)
+        self.assertIn("result after session end", text)
+        self.assertIn("Net: 0.00R ($0) — result after session end",
+                      text)
+        self.assertNotIn("+2.47R", text)
+
+    def test_asia_recap_active(self):
+        self.write_state("2026-12-14 15:45:00+07:00")
+        self.write_log([
+            {"type": "setup", "strategy": "asia",
+             "time": "2026-12-14 08:00:00+07:00",
+             "side": "LONG", "level": 3700.0, "atr": 9.0},
+            {"type": "blocked", "strategy": "asia",
+             "time": "2026-12-14 08:15:00+07:00", "side": "LONG",
+             "reason": "slot_occupied", "blocker": "prime",
+             "entry": 3701.0, "level": 3700.0},
+            {"type": "setup", "strategy": "asia",
+             "time": "2026-12-14 09:00:00+07:00",
+             "side": "SHORT", "level": 3680.0, "atr": 9.0},
+            {"type": "retest_expired", "strategy": "asia",
+             "time": "2026-12-14 12:00:00+07:00",
+             "side": "SHORT", "level": 3680.0},
+            {"type": "setup", "strategy": "asia",
+             "time": "2026-12-14 10:30:00+07:00",
+             "side": "LONG", "level": 3710.0, "atr": 10.0},
+            {"type": "entry", "strategy": "asia",
+             "time": "2026-12-14 11:00:00+07:00", "side": "LONG",
+             "entry": 3712.0, "stop": 3702.0, "target": 3737.0,
+             "lots": 0.1, "level": 3710.0},
+            {"type": "exit", "strategy": "asia",
+             "time": "2026-12-14 12:30:00+07:00", "side": "LONG",
+             "outcome": "target", "exit_price": 3737.0,
+             "net_R": 2.47, "pnl_usd": 247, "entry": 3712.0,
+             "entry_time": "2026-12-14 11:00:00+07:00"},
+            {"type": "setup", "strategy": "asia",
+             "time": "2026-12-14 13:00:00+07:00",
+             "side": "LONG", "level": 3740.0, "atr": 1.5},
+            {"type": "stop_too_small", "strategy": "asia",
+             "time": "2026-12-14 13:15:00+07:00", "side": "LONG",
+             "level": 3740.0, "atr": 1.5},
+            # Untagged = Prime: must not leak into the Asia recap.
+            {"type": "setup", "time": "2026-12-14 15:00:00+07:00",
+             "side": "LONG", "level": 3750.0, "atr": 9.0},
+        ])
+        text = daemon.maybe_alive_notes(
+            datetime(2026, 12, 14, 16, 30, tzinfo=w.PP),
+            dry_run=False, send_fn=self.rec)
+        self.assertIsNotNone(text)
+        self.assertIn("🟡 ASIA · Session recap — Mon Dec 14", text)
+        self.assertIn("Setups: 4 · Trades: 1 · "
+                      "Blocked: 1 (slot occupied) · Expired: 1 · "
+                      "Skipped (stop too small): 1", text)
+        self.assertIn("• LONG 11:00 @ $3,712.00 → exit 12:30, "
+                      "target hit, +2.47R (+247$)", text)
+        self.assertIn("Net: +2.47R (+247$)", text)
+        # Once only.
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 14, 16, 45, tzinfo=w.PP),
+            dry_run=False, send_fn=self.rec))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_asia_recap_quiet(self):
+        self.write_state("2026-12-14 15:45:00+07:00")
+        self.write_log([])
+        text = daemon.maybe_alive_notes(
+            datetime(2026, 12, 14, 16, 30, tzinfo=w.PP),
+            dry_run=False, send_fn=self.rec)
+        self.assertIsNotNone(text)
+        self.assertIn("🟡 ASIA · Session recap — Mon Dec 14", text)
+        self.assertIn("No Asia setups today", text)
+        self.assertIn("ran fine", text)
+        self.assertIn("processed 36 bars", text)
+        self.assertIsNone(daemon.maybe_alive_notes(
+            datetime(2026, 12, 14, 17, 0, tzinfo=w.PP),
+            dry_run=False, send_fn=self.rec))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_no_recap_outside_window_or_weekend(self):
+        self.write_state("2026-12-14 15:45:00+07:00")
+        self.write_log([])
+        for when in (datetime(2026, 12, 12, 16, 30, tzinfo=w.PP),
+                     # Saturday: no Asia session.
+                     datetime(2026, 12, 13, 0, 30, tzinfo=w.PP),
+                     # Sunday early: Sat evening has no prime.
+                     datetime(2026, 12, 14, 0, 30, tzinfo=w.PP),
+                     # Monday early: Sun evening has no prime.
+                     datetime(2026, 12, 8, 2, 0, tzinfo=w.PP),
+                     # Prime recap window closed: stale, skipped.
+                     datetime(2026, 12, 8, 2, 30, tzinfo=w.PP)):
+            self.assertIsNone(daemon.maybe_alive_notes(
+                when, dry_run=False, send_fn=self.rec), when)
+        self.assertEqual(len(self.sent), 0)
+
+    def test_recap_send_failure_retries_and_dry_run(self):
+        self.write_state("2026-12-08 00:15:00+07:00")
+        self.write_log([{"type": "setup",
+                         "time": "2026-12-07 20:00:00+07:00",
+                         "side": "LONG", "level": 3790.0, "atr": 9.2}])
+        def fail(text, chat_id=None, dry_run=False):
+            return False
+        self.assertIsNone(daemon.maybe_alive_notes(
+            self.TUE_0030, dry_run=False, send_fn=fail))
+        self.assertFalse((Path(self.tmp.name)
+                          / "alive_notes.json").exists())
+        # Dry-run shows the recap without consuming it.
+        text = daemon.maybe_alive_notes(self.TUE_0030, dry_run=True,
+                                        send_fn=self.rec)
+        self.assertIn("Session recap — Mon Dec 7", text)
+        self.assertFalse((Path(self.tmp.name)
+                          / "alive_notes.json").exists())
+        # A real run afterwards still sends and persists.
+        text = daemon.maybe_alive_notes(
+            datetime(2026, 12, 8, 0, 45, tzinfo=w.PP),
+            dry_run=False, send_fn=self.rec)
+        self.assertIn("Session recap — Mon Dec 7", text)
+        notes = json.loads((Path(self.tmp.name)
+                            / "alive_notes.json").read_text())
+        self.assertEqual(notes["prime"]["recap_date"], "2026-12-07")
+
+    def test_recap_date_survives_next_start_note(self):
+        self.prime_start()
+        self.write_state("2026-12-08 00:15:00+07:00")
+        self.write_log([])
+        daemon.maybe_alive_notes(self.TUE_0030, dry_run=False,
+                                 send_fn=self.rec)
+        # Tuesday evening start note resets the slot but must keep
+        # the recap guard for Monday's session.
+        text = daemon.maybe_alive_notes(
+            datetime(2026, 12, 8, 18, 0, tzinfo=w.PP),
+            dry_run=False, send_fn=self.rec)
+        self.assertIn("Watching tonight", text)
+        notes = json.loads((Path(self.tmp.name)
+                            / "alive_notes.json").read_text())
+        self.assertEqual(notes["prime"]["date"], "2026-12-08")
+        self.assertEqual(notes["prime"]["recap_date"], "2026-12-07")
 
 
 class TestCandleSaving(unittest.TestCase):

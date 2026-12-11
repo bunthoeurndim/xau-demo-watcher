@@ -72,7 +72,7 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.1.0-homedroid"
+VERSION = "1.1.1-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
@@ -188,29 +188,28 @@ def run_digest(dry_run=False):
 
 
 # ---------------------------------------------------------------------------
-# Alive notes (2026-12-10): heartbeat so a quiet prime evening does not
-# look like a dead bot (Naomi: "why so silent", 2026-12-08). The loop
-# sends ONE "Watching tonight" note at the first run inside prime, and
-# ONE "No setups tonight" note at the first run after prime ends IF
-# the evening was fully quiet (zero setups/entries/exits/USD-bias
-# blocks) AND the watcher ran through the end of prime. One per
-# evening each, tracked in $DATA_DIR/alive_notes.json (survives a
-# restart; a missing/corrupt file means "not sent"). Best-effort: a
-# failed Telegram send is retried on the next loop run; dry-run prints
-# without persisting, so testing never consumes a real note. The entry
-# rule, watcher, trader and morning digest are untouched.
-# Prime here is the entry prime: Mon-Fri 18:00-24:00, plus the
-# Tue-Sat 00:00-00:15 tail (which belongs to the previous evening).
-# The Prime quiet note is only sent in the 00:15-02:00 window after
-# prime ends, so a late restart does not send a stale note just
-# before the 08:00 digest (which covers the night). Asia mirrors it:
-# start note on the first run in Mon-Fri 07:00-16:00, quiet note in
-# the 16:15-18:00 window if the session had zero Asia events and
-# the watcher ran through 15:45. Notes are strategy-tagged.
+# Alive notes + session recaps: heartbeat so a quiet session does not
+# look like a dead bot (Naomi: "why so silent", 2026-12-08), plus a
+# recap after EVERY session (Naomi approved 2026-12-12, replacing the
+# quiet-only end-of-session notes). The loop sends ONE session-start
+# note at the first run inside each session, and ONE recap at the
+# first run in the recap window after it ends: Prime 00:15-02:00
+# after a Mon-Fri evening (Tue-Sat early morning), Asia 16:15-18:00
+# Mon-Fri. Only the most recent session is recapped, only inside its
+# window -- downtime through the whole window skips that recap, never
+# a stale one later. One recap per session date, tracked per
+# strategy in $DATA_DIR/alive_notes.json (survives a restart; a
+# missing/corrupt file means "not sent"). Best-effort: a failed
+# Telegram send is retried on the next loop run inside the window;
+# dry-run prints without persisting, so testing never consumes a
+# real note. The entry rule, watcher, trader and morning digest are
+# untouched. Prime here is the entry prime: Mon-Fri 18:00-24:00,
+# plus the Tue-Sat 00:00-00:15 tail (previous evening). Notes and
+# recaps are strategy-tagged.
 # ---------------------------------------------------------------------------
 
 ALIVE_NOTES_FILE = "alive_notes.json"
-QUIET_NOTE_CUTOFF_MINUTES = 120  # only send the quiet note before 02:00
+PRIME_RECAP_CUTOFF_MINUTES = 120  # Prime recap only before 02:00
 
 
 def alive_notes_path():
@@ -219,10 +218,15 @@ def alive_notes_path():
 
 def load_alive_notes():
     """Fail-open: a missing or corrupt file means 'nothing sent yet'.
-    Current shape: {prime: {date, start_sent, quiet_sent},
-                    asia: {date, start_sent, quiet_sent}}.
-    The pre-Asia shape {evening, prime_start_sent, quiet_sent} maps
-    to Prime, so a redeploy mid-evening does not resend its note."""
+    Current shape: {prime: {date, start_sent, recap_date},
+                    asia: {date, start_sent, recap_date}}
+    (recap_date = last session date whose recap was sent). The
+    pre-recap shape carried quiet_sent instead of recap_date; it is
+    preserved here and interpreted at recap time (see
+    _legacy_quiet_note_sent), so migration neither resends a quiet
+    note already sent nor suppresses a recap that is due. The
+    pre-Asia shape {evening, prime_start_sent, quiet_sent} maps to
+    Prime, so a redeploy mid-evening does not resend its note."""
     p = alive_notes_path()
     try:
         with open(p) as f:
@@ -389,14 +393,200 @@ def bot_ran_through_asia(day):
                                  15, 45, tzinfo=PP))
 
 
+def _legacy_quiet_note_sent(tag, session_date):
+    """Migration check for pre-recap state: the old code set
+    quiet_sent both when it SENT a quiet note and when it resolved
+    a non-quiet session without sending. Only the first case must
+    suppress the new recap, and it is exactly the case where the
+    session was quiet (zero setup/entry/exit/block in the old
+    count window) and the bot ran through the session end."""
+    if tag == "prime":
+        return (bot_ran_through_evening(session_date)
+                and count_evening_events(session_date) == 0)
+    return (bot_ran_through_asia(session_date)
+            and count_asia_events(session_date) == 0)
+
+
+def _session_window(tag, session_date):
+    """Recap counting window [start, end) for one session. Prime
+    setups form from 15:00, Asia setups from 04:00; the strategy
+    tag separates the 15:00-16:00 overlap, so no double counting.
+    Exits at/after the window end belong to no recap (the exit
+    alert covers them)."""
+    base = datetime(session_date.year, session_date.month,
+                    session_date.day, tzinfo=PP)
+    if tag == "prime":
+        return base + timedelta(hours=15), base + timedelta(hours=24)
+    return base + timedelta(hours=4), base + timedelta(hours=16)
+
+
+def _session_events(tag, session_date):
+    """This strategy's demo-log events in the recap window.
+    Untagged historical events are Prime. Missing/corrupt log
+    counts as no events (fail-open)."""
+    start, end = _session_window(tag, session_date)
+    out = []
+    try:
+        for ev in watcher.load_events():
+            if str(ev.get("strategy", "prime")) != tag:
+                continue
+            t = ev.get("_t")
+            if t is not None and start <= t < end:
+                out.append(ev)
+    except Exception:
+        return []
+    return out
+
+
+def _open_trade(tag, session_date):
+    """The strategy's still-open trade from watcher state, if it
+    was entered in this session's recap window, else None."""
+    try:
+        active = (watcher.load_state().get("strategies", {})
+                  .get(tag, {}).get("active"))
+    except Exception:
+        return None
+    if not isinstance(active, dict):
+        return None
+    try:
+        entered = watcher.parse_dt(active["entry_time"])
+    except Exception:
+        return None
+    start, end = _session_window(tag, session_date)
+    return active if start <= entered < end else None
+
+
+def session_recap_text(tag, session_date):
+    """End-of-session recap for one strategy, in simple words with
+    chart-comparable times. Quiet sessions keep the alive proof
+    (bars processed); active sessions list counts, each closed
+    trade, any trade still open (excluded from net), and the
+    session net from exits inside the counting window."""
+    label = "🟢 PRIME" if tag == "prime" else "🟡 ASIA"
+    header = (f"{label} · Session recap — "
+              f"{session_date:%a %b} {session_date.day}")
+    events = _session_events(tag, session_date)
+    by_type = {}
+    for ev in events:
+        by_type.setdefault(ev.get("type"), []).append(ev)
+    setups = by_type.get("setup", [])
+    entries = by_type.get("entry", [])
+    exits = by_type.get("exit", [])
+    blocked = by_type.get("blocked", [])
+    expired = by_type.get("retest_expired", [])
+    skipped = by_type.get("stop_too_small", [])
+    outside = by_type.get("retest_outside_prime", [])
+
+    if not (setups or entries or exits or blocked):
+        if tag == "prime":
+            n = bars_processed(session_date)
+            ran = bot_ran_through_evening(session_date)
+            line = "🌙 No setups tonight"
+        else:
+            n = asia_bars_processed(session_date)
+            ran = bot_ran_through_asia(session_date)
+            line = "🌙 No Asia setups today"
+        if ran:
+            line += " — bot ran fine"
+            line += f", processed {n} bars." if n else "."
+        elif n:
+            line += (f" — processed {n} bars "
+                     "(bot did not run through session end).")
+        else:
+            line += "."
+        return f"{header}\n{line}"
+
+    reason_labels = {"usd_bias": "dollar filter",
+                     "slot_occupied": "slot occupied"}
+    reason_counts = {}
+    for ev in blocked:
+        r = reason_labels.get(ev.get("reason"), ev.get("reason")
+                              or "blocked")
+        reason_counts[r] = reason_counts.get(r, 0) + 1
+    counts = (f"Setups: {len(setups)} · Trades: {len(entries)} · "
+              f"Blocked: {len(blocked)}")
+    if blocked:
+        parts = [r if c == 1 else f"{r} ×{c}"
+                 for r, c in reason_counts.items()]
+        counts += f" ({', '.join(parts)})"
+    counts += f" · Expired: {len(expired)}"
+    if skipped:
+        counts += f" · Skipped (stop too small): {len(skipped)}"
+    if outside:
+        counts += f" · Touched outside session: {len(outside)}"
+    unresolved = (len(setups) - len(entries) - len(blocked)
+                  - len(expired) - len(skipped) - len(outside))
+    if unresolved > 0:
+        counts += f" · Still waiting at session end: {unresolved}"
+    lines = [header, counts]
+
+    outcome_words = {"target": "target hit", "stop": "stop hit",
+                     "timeout": "time up"}
+    closed_entry_times = set()
+    for ev in exits:
+        if ev.get("entry_time"):
+            closed_entry_times.add(ev["entry_time"])
+        try:
+            entry_hhmm = f"{watcher.parse_dt(ev['entry_time']):%H:%M}"
+        except Exception:
+            entry_hhmm = "?"
+        lines.append(
+            f"• {ev.get('side', '?')} {entry_hhmm} @ "
+            f"${ev.get('entry', 0):,.2f} → exit {ev['_t']:%H:%M}, "
+            f"{outcome_words.get(ev.get('outcome'), ev.get('outcome'))}, "
+            f"{ev.get('net_R', 0):+.2f}R ({ev.get('pnl_usd', 0):+d}$)")
+    open_trade = _open_trade(tag, session_date)
+    open_entry_time = (open_trade.get("entry_time")
+                       if open_trade else None)
+    after_session = False
+    for ev in entries:
+        if ev.get("time") in closed_entry_times:
+            continue
+        if ev.get("time") == open_entry_time:
+            continue
+        after_session = True
+        lines.append(
+            f"• {ev.get('side', '?')} {ev['_t']:%H:%M} @ "
+            f"${ev.get('entry', 0):,.2f} → result after session end "
+            "(see exit alert), not in net")
+    if open_trade:
+        side = "LONG" if open_trade.get("dir") == 1 else "SHORT"
+        try:
+            entry_hhmm = (f"{watcher.parse_dt(open_entry_time):%H:%M}")
+        except Exception:
+            entry_hhmm = "?"
+        lines.append(
+            f"• Still open: {side} {entry_hhmm} @ "
+            f"${open_trade.get('entry', 0):,.2f} · "
+            f"stop ${open_trade.get('stop', 0):,.2f} · "
+            f"target ${open_trade.get('target', 0):,.2f} "
+            "(not in net)")
+
+    net_r = sum(ev.get("net_R", 0) for ev in exits)
+    net_usd = sum(ev.get("pnl_usd", 0) for ev in exits)
+    if net_r == 0 and net_usd == 0:
+        net = "Net: 0.00R ($0)"
+    else:
+        net = f"Net: {net_r:+.2f}R ({net_usd:+d}$)"
+    if not entries and not exits:
+        net += " — no trade taken"
+    elif open_trade and not exits:
+        net += " — trade still open"
+    elif after_session and not exits:
+        net += " — result after session end"
+    lines.append(net)
+    return "\n".join(lines)
+
+
 def maybe_alive_notes(now, dry_run=False, send_fn=None):
-    """Send the session-start / end-of-session quiet notes when due,
-    per strategy (Prime evening, Asia daytime), tagged. Called once
-    per loop iteration (after run_check). Returns the first text sent
-    (or that would be sent in dry-run), else None. Never raises: any
-    failure is logged and the daemon keeps running. send_fn is a test
-    seam: (text, chat_id=..., dry_run=...) -> bool. Dry-run never
-    persists, so testing never consumes a real note."""
+    """Send the session-start notes and end-of-session recaps when
+    due, per strategy (Prime evening, Asia daytime), tagged.
+    Called once per loop iteration (after run_check). Returns the
+    first text sent (or that would be sent in dry-run), else None.
+    Never raises: any failure is logged and the daemon keeps
+    running. send_fn is a test seam:
+    (text, chat_id=..., dry_run=...) -> bool. Dry-run never
+    persists, so testing never consumes a real note or recap."""
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "7989720061")
     send = send_fn or send_telegram
     sent_texts = []
@@ -410,9 +600,14 @@ def maybe_alive_notes(now, dry_run=False, send_fn=None):
         def start_note(tag, session_date, text):
             slot = notes.setdefault(tag, {})
             if slot.get("date") != session_date.isoformat():
+                # Preserve the last-recap date across the slot reset:
+                # it is the once-per-session recap guard.
+                recap_date = slot.get("recap_date")
                 slot.clear()
                 slot.update({"date": session_date.isoformat(),
-                             "start_sent": False, "quiet_sent": False})
+                             "start_sent": False})
+                if recap_date:
+                    slot["recap_date"] = recap_date
                 # Not persisted yet: a failed send must leave no
                 # trace, so the next run retries from scratch.
             if slot.get("start_sent"):
@@ -429,63 +624,53 @@ def maybe_alive_notes(now, dry_run=False, send_fn=None):
             else:
                 log("alive note send failed (will retry next run)")
 
-        def quiet_note(tag, session_date, quiet, bars, text):
-            slot = notes.get(tag) or {}
-            if slot.get("date") != session_date.isoformat():
+        def recap_note(tag, session_date):
+            slot = notes.setdefault(tag, {})
+            if slot.get("recap_date") == session_date.isoformat():
                 return
-            if slot.get("quiet_sent"):
-                return
-            if not quiet:
-                # Resolve the session (do not re-evaluate) once decided.
-                slot["quiet_sent"] = True
+            if (slot.get("date") == session_date.isoformat()
+                    and slot.get("quiet_sent")
+                    and _legacy_quiet_note_sent(tag, session_date)):
+                # Pre-recap code already sent this session's quiet
+                # note; record it as recapped, do not resend.
+                slot["recap_date"] = session_date.isoformat()
                 persist()
                 return
+            text = session_recap_text(tag, session_date)
             ok = send(text, chat_id=chat_id, dry_run=dry_run)
             if dry_run:
                 sent_texts.append(text)
                 return
             if ok:
-                slot["quiet_sent"] = True
+                slot["recap_date"] = session_date.isoformat()
+                slot.pop("quiet_sent", None)
                 persist()
-                log(f"alive note sent: {text}")
+                log(f"session recap sent: {text}")
                 sent_texts.append(text)
             else:
-                log("alive note send failed (will retry next run)")
+                log("session recap send failed (will retry next run)")
 
-        # Asia session start / quiet-end (quiet window 16:15-18:00,
-        # before the Prime start note).
+        # Asia session start / recap (recap window 16:15-18:00
+        # Mon-Fri, before the Prime start note).
         asia_day = asia_date_for(now)
         if asia_day is not None:
             start_note("asia", asia_day, asia_start_text())
         mins = now.hour * 60 + now.minute
         if now.weekday() <= 4 and 16 * 60 + 15 <= mins < 18 * 60:
-            day = now.date()
-            n = asia_bars_processed(day)
-            quiet_note(
-                "asia", day,
-                bot_ran_through_asia(day) and count_asia_events(day) == 0,
-                n,
-                "🟡 ASIA · 🌙 No Asia setups today — bot ran fine"
-                + (f", processed {n} bars." if n else "."))
+            recap_note("asia", now.date())
 
-        # Prime evening start / quiet-end (quiet window 00:15-02:00
-        # after prime ends, as before).
+        # Prime evening start / recap (recap window 00:15-02:00
+        # Tue-Sat, after a Mon-Fri prime evening; no recap after
+        # Sat/Sun evenings, which have no prime session).
         if is_in_prime(now):
             start_note("prime", evening_date_for(now), prime_start_text())
-        if 15 <= mins < QUIET_NOTE_CUTOFF_MINUTES:
-            ev = (now - timedelta(days=1)).date()
-            n = bars_processed(ev)
-            quiet_note(
-                "prime", ev,
-                bot_ran_through_evening(ev)
-                and count_evening_events(ev) == 0,
-                n,
-                "🟢 PRIME · 🌙 No setups tonight — bot ran fine"
-                + (f", processed {n} bars." if n else "."))
+        if 1 <= now.weekday() <= 5 and 15 <= mins < PRIME_RECAP_CUTOFF_MINUTES:
+            recap_note("prime", (now - timedelta(days=1)).date())
         return sent_texts[0] if sent_texts else None
     except Exception as e:
         log(f"alive notes failed (non-fatal): {type(e).__name__}: {e}")
         return sent_texts[0] if sent_texts else None
+
 
 def next_quarter_hour(now):
     """Next M15 boundary after now (Phnom Penh time)."""

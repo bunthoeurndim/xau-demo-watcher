@@ -48,13 +48,14 @@
     "retest_window_bars": 12,
     "rule": "XAUUSD Exness M15. Donchian-30 breakout close; wait up to 12 bars for a pullback touch of the breakout level; enter at that bar's close. Stop 1.0x ATR(14) at the signal bar, target 2.5R, max hold 20 bars. $100 risk/trade. Entries only in prime 18:00-24:00 Asia/Phnom_Penh, Mon-Fri. USD-bias filter: trade only with the dollar trend (EUR/USD daily close vs 10-day MA, prior-day read; longs only when EUR/USD above MA, shorts only when below)."
   },
-  "updated": "2026-12-11",
-  "version": "1.1.0",
+  "updated": "2026-12-12",
+  "version": "1.1.1",
   "watch_notes": [
     "Watch for weak retests that reverse immediately \u2014 both live stop-outs (Dec 9, Dec 10) were retests that touched the level then reversed.",
     "Record whether the retest bar touches an unmitigated FVG or order block \u2014 that is the context that may predict the outcome.",
     "A breakout bar with a large body (high displacement vs ATR) is an aggressive breakout; most Donchian breakouts are small closes just through the level.",
     "Do not change the entry rule from this file \u2014 a rule change needs a backtest beating the baseline on both halves plus Naomi's go-ahead.",
-    "Watch Asia separately: setups/entries/exits/blocks are tagged strategy=asia in the log and journal. Compare Asia live expectancy/PF/drawdown against its weak out-of-sample backtest before trusting it; Prime stats must stay uncontaminated."
+    "Watch Asia separately: setups/entries/exits/blocks are tagged strategy=asia in the log and journal. Compare Asia live expectancy/PF/drawdown against its weak out-of-sample backtest before trusting it; Prime stats must stay uncontaminated.",
+    "Session recaps send after EVERY session per strategy since 2026-12-12 (Naomi approved), replacing the quiet-only end-of-session notes: Prime recap 00:15-02:00 after a Mon-Fri evening, Asia recap 16:15-18:00 Mon-Fri, tagged, with setup/trade/block/expired counts and session net; quiet sessions keep the bars-processed alive proof. Recap counting windows: Prime [15:00, 24:00), Asia [04:00, 16:00); exits after the window belong to no recap (exit alert only)."
   ]
 }
