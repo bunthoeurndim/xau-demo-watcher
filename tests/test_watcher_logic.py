@@ -384,7 +384,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.1")
+        self.assertEqual(m.get("version"), "1.1.2")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -497,7 +497,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.1", text)
+        self.assertIn("brain v1.1.2", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -1656,6 +1656,267 @@ class TestMondayCatchUp(unittest.TestCase):
         self.assertIsNone(slots["prime"]["pending"])
         self.assertIsNone(slots["asia"]["pending"])
         self.assertEqual(state["last_bar"], w.fmt_dt(ind[-2]["time"]))
+
+
+class TestAsiaBreakevenLock(unittest.TestCase):
+    """Asia-only breakeven+lock experiment (2026-12-14, Naomi
+    approved): +2R wick arms stop at entry+0.2R from next bar,
+    shadow counterfactual after a breakeven_lock exit. Prime must
+    never arm. Hand bars use a wide Donchian band so no setup
+    claims interfere; entry 3600, stop_dist 10 (stop 3590 long /
+    3610 short, target 3625 / 3575, lock 3602 / 3598)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+        w.usd_bias = lambda: (0, None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.environ.pop("DATA_DIR", None)
+
+    def _events(self):
+        p = Path(self.tmp.name) / "demo_paper_trades.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+    def _journal(self):
+        p = Path(self.tmp.name) / "trade_journal.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+    @staticmethod
+    def _active(tag="asia", direction=1, bars_held=0, with_be=True):
+        a = {"dir": direction, "strategy": tag, "entry": 3600.0,
+             "stop": 3600.0 - direction * 10.0,
+             "target": 3600.0 + direction * 25.0,
+             "stop_dist": 10.0,
+             "entry_time": "2026-12-15 10:00:00+07:00",
+             "bars_held": bars_held, "ctx": None}
+        if with_be and tag == "asia":
+            a["be_armed"] = False
+            a["be_stop"] = None
+        return a
+
+    def _state(self, active, tag="asia"):
+        slots = {t: {"pending": None, "active": None}
+                 for t in ("prime", "asia")}
+        slots[tag]["active"] = active
+        return {"last_bar": "2026-12-15 10:00:00+07:00",
+                "strategies": slots, "shadow": []}
+
+    def _run(self, specs, state, now_at="2026-12-15T12:00:00+07:00"):
+        """specs: (time, open, high, low, close); a forming tail bar
+        is appended (advance_state only processes closed bars)."""
+        import io
+        from contextlib import redirect_stdout
+        bars = [{"time": w.parse_dt(t), "open": o, "high": h, "low": l,
+                 "close": c, "upper": 9999.0, "lower": 0.0, "atr": 5.0}
+                for t, o, h, l, c in specs]
+        last = bars[-1]
+        bars.append({**last, "time": last["time"] + timedelta(minutes=15)})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            w.advance_state(bars, state, w.parse_dt(now_at),
+                            "7989720061", True)
+        return buf.getvalue()
+
+    ARM_BAR = ("2026-12-15T10:15:00+07:00", 3600.0, 3621.0, 3599.0, 3615.0)
+    LOCK_BAR = ("2026-12-15T10:30:00+07:00", 3610.0, 3612.0, 3601.0, 3605.0)
+
+    def test_asia_arms_and_exits_at_lock_shadow_to_target(self):
+        state = self._state(self._active())
+        out = self._run([self.ARM_BAR, self.LOCK_BAR,
+                         ("2026-12-15T10:45:00+07:00", 3605.0, 3626.0,
+                          3600.0, 3624.0)], state)
+        events = self._events()
+        self.assertEqual([e["type"] for e in events],
+                         ["be_armed", "exit", "shadow_exit"])
+        arm, ex, sh = events
+        self.assertEqual(arm["strategy"], "asia")
+        self.assertEqual(arm["be_stop"], 3602.0)
+        self.assertEqual(arm["trigger_time"], "2026-12-15 10:15:00+07:00")
+        self.assertEqual(ex["outcome"], "breakeven_lock")
+        self.assertEqual(ex["exit_price"], 3602.0)
+        self.assertEqual(ex["net_R"], 0.17)  # +0.2R - 0.30/10 cost
+        self.assertEqual(ex["pnl_usd"], 17)
+        self.assertEqual(sh["outcome"], "target")
+        self.assertEqual(sh["net_R"], 2.47)
+        self.assertEqual(sh["entry_time"], "2026-12-15 10:00:00+07:00")
+        self.assertIn("🟡 ASIA · 🔒 Breakeven+lock armed", out)
+        self.assertIn("locked profit exit", out)
+        self.assertIsNone(state["strategies"]["asia"]["active"])
+        self.assertEqual(state["shadow"], [])
+        self.assertEqual([e["type"] for e in self._journal()],
+                         ["be_armed", "exit", "shadow_exit"])
+
+    def test_arming_bar_both_touch_original_stop_exits_no_arm(self):
+        state = self._state(self._active())
+        self._run([("2026-12-15T10:15:00+07:00", 3600.0, 3621.0,
+                    3589.0, 3600.0)], state)
+        events = self._events()
+        self.assertEqual([e["type"] for e in events], ["exit"])
+        self.assertEqual(events[0]["outcome"], "stop")
+        self.assertEqual(events[0]["net_R"], -1.03)
+        self.assertEqual(state["shadow"], [])
+
+    def test_target_before_arm_is_target_no_shadow(self):
+        state = self._state(self._active())
+        self._run([("2026-12-15T10:15:00+07:00", 3600.0, 3626.0,
+                    3599.0, 3624.0)], state)
+        events = self._events()
+        self.assertEqual([e["type"] for e in events], ["exit"])
+        self.assertEqual(events[0]["outcome"], "target")
+        self.assertEqual(state["shadow"], [])
+
+    def test_armed_then_target_is_target_no_shadow(self):
+        state = self._state(self._active())
+        self._run([self.ARM_BAR,
+                   ("2026-12-15T10:30:00+07:00", 3615.0, 3626.0,
+                    3610.0, 3624.0)], state)
+        events = self._events()
+        self.assertEqual([e["type"] for e in events], ["be_armed", "exit"])
+        self.assertEqual(events[1]["outcome"], "target")
+        self.assertEqual(events[1]["net_R"], 2.47)
+        self.assertEqual(state["shadow"], [])
+
+    def test_prime_never_arms_same_path(self):
+        state = self._state(self._active(tag="prime"), tag="prime")
+        out = self._run([self.ARM_BAR, self.LOCK_BAR,
+                         ("2026-12-15T10:45:00+07:00", 3605.0, 3608.0,
+                          3589.0, 3592.0)], state)
+        events = self._events()
+        self.assertEqual([e["type"] for e in events], ["exit"])
+        self.assertEqual(events[0]["strategy"], "prime")
+        self.assertEqual(events[0]["outcome"], "stop")
+        self.assertNotIn("Breakeven", out)
+        self.assertEqual(state["shadow"], [])
+
+    def test_short_arms_and_exits_at_lock(self):
+        state = self._state(self._active(direction=-1))
+        self._run([("2026-12-15T10:15:00+07:00", 3600.0, 3601.0,
+                    3579.0, 3585.0),
+                   ("2026-12-15T10:30:00+07:00", 3590.0, 3599.0,
+                    3588.0, 3595.0)], state)
+        events = self._events()
+        self.assertEqual([e["type"] for e in events], ["be_armed", "exit"])
+        self.assertEqual(events[0]["be_stop"], 3598.0)
+        self.assertEqual(events[1]["outcome"], "breakeven_lock")
+        self.assertEqual(events[1]["exit_price"], 3598.0)
+        self.assertEqual(events[1]["net_R"], 0.17)
+        self.assertEqual(len(state["shadow"]), 1)
+
+    def test_shadow_to_stop_and_timeout(self):
+        # Shadow to original stop.
+        state = self._state(self._active())
+        self._run([self.ARM_BAR, self.LOCK_BAR,
+                   ("2026-12-15T10:45:00+07:00", 3605.0, 3608.0,
+                    3589.0, 3592.0)], state)
+        sh = [e for e in self._events() if e["type"] == "shadow_exit"]
+        self.assertEqual(len(sh), 1)
+        self.assertEqual(sh[0]["outcome"], "stop")
+        self.assertEqual(sh[0]["net_R"], -1.03)
+        # Shadow to timeout at bar 20 close.
+        state = self._state(self._active(bars_held=17))
+        self._run([self.ARM_BAR, self.LOCK_BAR,
+                   ("2026-12-15T10:45:00+07:00", 3605.0, 3612.0,
+                    3603.0, 3610.0)], state)
+        sh = [e for e in self._events() if e["type"] == "shadow_exit"]
+        self.assertEqual(len(sh), 2)
+        self.assertEqual(sh[1]["outcome"], "timeout")
+        self.assertEqual(sh[1]["net_R"], 0.97)  # +1.0R - cost
+
+    def test_shadow_survives_save_load(self):
+        state = self._state(self._active())
+        self._run([self.ARM_BAR, self.LOCK_BAR], state)
+        self.assertEqual(len(state["shadow"]), 1)
+        w.save_state(state)
+        loaded = w.load_state()
+        self.assertEqual(len(loaded["shadow"]), 1)
+        self.assertEqual(loaded["shadow"][0]["entry_time"],
+                         "2026-12-15 10:00:00+07:00")
+        self._run([("2026-12-15T10:45:00+07:00", 3605.0, 3626.0,
+                    3600.0, 3624.0)], loaded)
+        sh = [e for e in self._events() if e["type"] == "shadow_exit"]
+        self.assertEqual(len(sh), 1)
+        self.assertEqual(sh[0]["outcome"], "target")
+        self.assertEqual(loaded["shadow"], [])
+
+    def test_old_state_migration(self):
+        # Pre-experiment strategies shape: no shadow, Asia active
+        # without be fields; Prime active gains no new fields.
+        state = {"last_bar": "2026-12-15 10:00:00+07:00",
+                 "strategies": {
+                     "prime": {"pending": None,
+                               "active": self._active(tag="prime")},
+                     "asia": {"pending": None,
+                              "active": self._active(with_be=False)}}}
+        w.normalize_state(state)
+        self.assertEqual(state["shadow"], [])
+        asia = state["strategies"]["asia"]["active"]
+        self.assertFalse(asia["be_armed"])
+        self.assertIsNone(asia["be_stop"])
+        self.assertNotIn("be_armed",
+                         state["strategies"]["prime"]["active"])
+        # Old-format top-level shape still maps to Prime.
+        old = {"last_bar": None, "pending": None,
+               "active": self._active(tag="prime")}
+        w.normalize_state(old)
+        self.assertEqual(old["shadow"], [])
+        self.assertIsNotNone(old["strategies"]["prime"]["active"])
+
+    def test_recap_ignores_be_armed_and_shadow_exit(self):
+        p = Path(self.tmp.name) / "demo_paper_trades.jsonl"
+        rows = [
+            {"type": "setup", "strategy": "asia",
+             "time": "2026-12-15 09:45:00+07:00", "side": "LONG",
+             "level": 3599.0, "atr": 10.0},
+            {"type": "entry", "strategy": "asia",
+             "time": "2026-12-15 10:00:00+07:00", "side": "LONG",
+             "entry": 3600.0, "stop": 3590.0, "target": 3625.0,
+             "lots": 0.1, "level": 3599.0},
+            {"type": "be_armed", "strategy": "asia",
+             "time": "2026-12-15 10:15:00+07:00", "side": "LONG",
+             "entry": 3600.0, "be_stop": 3602.0},
+            {"type": "exit", "strategy": "asia",
+             "time": "2026-12-15 10:30:00+07:00", "side": "LONG",
+             "outcome": "breakeven_lock", "exit_price": 3602.0,
+             "net_R": 0.17, "pnl_usd": 17, "entry": 3600.0,
+             "entry_time": "2026-12-15 10:00:00+07:00"},
+            {"type": "shadow_exit", "strategy": "asia",
+             "time": "2026-12-15 10:45:00+07:00", "side": "LONG",
+             "outcome": "target", "exit_price": 3625.0,
+             "net_R": 2.47, "pnl_usd": 247, "entry": 3600.0,
+             "entry_time": "2026-12-15 10:00:00+07:00"},
+        ]
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        from datetime import date
+        text = daemon.session_recap_text("asia", date(2026, 12, 15))
+        self.assertIn("Setups: 1 · Trades: 1 · Blocked: 0", text)
+        self.assertIn("locked profit", text)
+        self.assertIn("Net: +0.17R (+17$)", text)
+        self.assertNotIn("2.47", text)
+        # Alive-note event count also ignores the new types.
+        self.assertEqual(daemon.count_asia_events(date(2026, 12, 15)), 3)
+
+    def test_trader_latest_exit_ignores_shadow(self):
+        import auto_trader as at
+        p = Path(self.tmp.name) / "demo_paper_trades.jsonl"
+        rows = [
+            {"type": "exit", "strategy": "asia",
+             "time": "2026-12-15 10:30:00+07:00",
+             "outcome": "breakeven_lock",
+             "entry_time": "2026-12-15 10:00:00+07:00"},
+            {"type": "shadow_exit", "strategy": "asia",
+             "time": "2026-12-15 10:45:00+07:00",
+             "outcome": "target",
+             "entry_time": "2026-12-15 10:00:00+07:00"},
+        ]
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        ex = at.latest_exit_for(p, "2026-12-15 10:00:00+07:00", "asia")
+        self.assertEqual(ex["outcome"], "breakeven_lock")
 
 
 if __name__ == "__main__":

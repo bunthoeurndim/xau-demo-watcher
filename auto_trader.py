@@ -26,7 +26,12 @@ Sizing: lots = floor(risk_usd / stop_dist / 100, 2), clamped to the
 
 Exits mirror the paper trade: SL/TP close server-side; on a paper
 timeout exit the trader closes the demo position via the API (live) or
-logs what it would close (dry-run).
+logs what it would close (dry-run). Same for an Asia breakeven_lock
+exit (2026-12-14 experiment): the client has no verified position
+SL-modify endpoint, so the demo position keeps its original SL/TP
+while armed and is closed via the API when the paper lock exit
+fires (existing reconciliation: paper owner gone + demo position
+still open -> close; already-closed server-side is a no-op).
 
 Usage:
   auto_trader.py [--config config_demo.json]
@@ -307,13 +312,17 @@ def main(argv=None):
                      "position_id": open_pos.get("position_id"),
                      "outcome": outcome})
         else:
-            log({"action": "would_close" if outcome == "timeout" else "exit_observed",
+            # Timeout and Asia breakeven_lock exits have no server-side
+            # close at the paper price, so live mode closes via API;
+            # dry-run logs the same would-close.
+            api_close = outcome in ("timeout", "breakeven_lock")
+            log({"action": "would_close" if api_close else "exit_observed",
                  "strategy": owner,
                  "position_id": open_pos.get("position_id"), "outcome": outcome,
                  "note": "dry-run: no real position exists"})
-            if outcome == "timeout":
+            if api_close:
                 send_telegram(
-                    f"{prefix}🤖 DRY-RUN would close position (paper timeout exit, 20 bars). "
+                    f"{prefix}🤖 DRY-RUN would close position (paper {outcome} exit). "
                     f"No real position exists.", chat_id, args.print_only)
         tstate["open_position"] = None
         save_json(state_path, tstate)

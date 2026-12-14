@@ -7,18 +7,37 @@ credentials and its config are not in this package at all, and
 `auto_trader.py` refuses to run unless both the config account and
 the credentials account are the demo account.
 
-## Rule (v13, unchanged)
+## Rule (v13 + parallel Asia + Asia breakeven+lock experiment)
 
-Donchian-30 M15 breakout close, retest within 8 bars, enter at the
+Donchian-30 M15 breakout close, retest within 12 bars, enter at the
 retest bar's close. Stop 1.0x ATR(14), target 2.5x stop, max 20 bars,
-$100 risk/trade, lots floored (never rounded up). Entries only in
-prime hours 18:00–23:00 Mon–Fri Asia/Phnom_Penh, plus the USD-bias
-filter: only trade with the dollar trend (EUR/USD daily close vs
-10-day MA, prior-day read from the demo Exness feed; longs only when
-EUR/USD is above its MA, shorts only when below). Blocked entries are
-logged, no Telegram alert. This move changes portability only — no
-strategy change. Backtest v13: +44.7R, 118 trades, 46.6% win,
-+0.38R/trade, PF 1.74, DD 5.4R.
+$100 risk/trade, lots floored (never rounded up). USD-bias filter:
+only trade with the dollar trend (EUR/USD daily close vs 10-day MA,
+prior-day read from the demo Exness feed; longs only when EUR/USD
+above its MA, shorts only when below).
+
+Two parallel strategies, same rule, separate tagged tracking, one
+shared position slot, combined daily caps (max 3 entries/day, $300
+daily loss): **PRIME** entries 18:00–24:00 Mon–Fri Asia/Phnom_Penh
+(original rule, the real-money gate strategy, claims breakouts
+first) and **ASIA** entries 07:00–16:00 (experiment, thin
+out-of-sample backtest; judged on its own record). Prime backtest:
++51.7R, 118 trades, 48.3% win, PF 1.89, DD 5.4R. Asia backtest:
++39.6R, 150 trades, out-of-sample +3.5R, DD 12.2R.
+
+**Asia breakeven+lock experiment** (approved 2026-12-14, first
+session 2026-12-15, ASIA ONLY — Prime never arms): when a closed
+bar's extreme reaches +2R, the Asia stop moves to entry +0.2R from
+the next bar (target/max-hold unchanged; both-touch bar = stop
+first). Backtest Asia +45.7R vs +39.6R but in-sample margin 0.1R
+and the same rule fails Prime, so it is an experiment, not proven.
+After a `breakeven_lock` exit the trade is shadow-tracked under the
+old fixed exit (`shadow_exit` event, never counted as a trade) so
+the review — after 20 Asia closed trades or 2027-01-11 — compares
+Asia net R vs shadow net R on identical entries; keep only if
+ahead, else revert. The demo position keeps its original SL/TP
+while armed (no verified SL-modify endpoint); the trader closes it
+via API on the paper `breakeven_lock` exit.
 
 ## Files
 

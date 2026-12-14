@@ -26,13 +26,14 @@
     }
   ],
   "lessons": [
-    "FVG/OB confluence at retest raises per-trade quality (win 57%, PF 2.60) but halves frequency (61 vs 118 trades) and fails in-sample on total R \u2014 REJECTED as a filter (v14-A).",
-    "Displacement over 2.0x ATR on the breakout bar is far too strict \u2014 only 12 trades in 6 months \u2014 REJECTED (v14-B).",
-    "CHoCH veto during the retest window fired 8 times in 6 months and changed one trade \u2014 a no-op \u2014 REJECTED (v14-D).",
+    "FVG/OB confluence at retest raises per-trade quality (win 57%, PF 2.60) but halves frequency (61 vs 118 trades) and fails in-sample on total R — REJECTED as a filter (v14-A).",
+    "Displacement over 2.0x ATR on the breakout bar is far too strict — only 12 trades in 6 months — REJECTED (v14-B).",
+    "CHoCH veto during the retest window fired 8 times in 6 months and changed one trade — a no-op — REJECTED (v14-D).",
     "The dollar-bias filter keeps the edge (v13 +44.7R vs +21.6R without it). Do NOT drop it.",
-    "Do NOT loosen the retest window or drop the dollar filter to chase frequency \u2014 both destroy the edge in backtest.",
+    "Do NOT loosen the retest window or drop the dollar filter to chase frequency — both destroy the edge in backtest.",
     "The 'no trade' problem was operational (sparse VM wakes, catch-up too late), not strategic. The phone's 15-min loop is the fix.",
-    "Asia parallel strategy added 2026-12-11 for more trades (Naomi approved): same rule in 07:00-16:00, separate tracking, shared slot/caps. Its backtest edge is thin out-of-sample (+3.5R) -- judge it only on its own tagged record, never blended into Prime gate stats."
+    "Asia parallel strategy added 2026-12-11 for more trades (Naomi approved): same rule in 07:00-16:00, separate tracking, shared slot/caps. Its backtest edge is thin out-of-sample (+3.5R) -- judge it only on its own tagged record, never blended into Prime gate stats.",
+    "Asia breakeven+lock experiment from 2026-12-15 (Naomi approved 2026-12-14): Asia stop moves to entry+0.2R after a +2R wick, next bar. Evidence thin (backtest IS margin 0.1R, fails Prime) -- judge only against shadow_exit counterfactuals on identical entries at the review point (20 Asia trades or 2027-01-11); revert if not ahead. Prime never arms."
   ],
   "strategy": {
     "backtest": "Exness M15 May 16-Nov 16 2026: +51.7R, 118 trades, 48.3% win, PF 1.89, max DD 5.4R.",
@@ -46,16 +47,25 @@
     },
     "retest_12_since": "2026-12-10",
     "retest_window_bars": 12,
-    "rule": "XAUUSD Exness M15. Donchian-30 breakout close; wait up to 12 bars for a pullback touch of the breakout level; enter at that bar's close. Stop 1.0x ATR(14) at the signal bar, target 2.5R, max hold 20 bars. $100 risk/trade. Entries only in prime 18:00-24:00 Asia/Phnom_Penh, Mon-Fri. USD-bias filter: trade only with the dollar trend (EUR/USD daily close vs 10-day MA, prior-day read; longs only when EUR/USD above MA, shorts only when below)."
+    "rule": "XAUUSD Exness M15. Donchian-30 breakout close; wait up to 12 bars for a pullback touch of the breakout level; enter at that bar's close. Stop 1.0x ATR(14) at the signal bar, target 2.5R, max hold 20 bars. $100 risk/trade. Entries only in prime 18:00-24:00 Asia/Phnom_Penh, Mon-Fri. USD-bias filter: trade only with the dollar trend (EUR/USD daily close vs 10-day MA, prior-day read; longs only when EUR/USD above MA, shorts only when below).",
+    "asia_breakeven_lock_experiment": {
+      "name": "asia_breakeven_lock",
+      "approved": "2026-12-14 (Naomi: 'Run breakeven+lock on Asia only as experiment')",
+      "live_since": "2026-12-15",
+      "rule": "ASIA ONLY. When a closed M15 bar's extreme reaches +2R (long high >= entry+2*stop_dist, short low <= entry-2*stop_dist), breakeven+lock arms: stop moves to entry+0.2R (short entry-0.2R), effective from the NEXT bar. Exit checks use the stop in force at bar start; both-touch bar = stop first; arming evaluated only if no exit that bar. Target stays 2.5R, max hold 20 bars. Exit outcome 'breakeven_lock' (+0.2R gross minus cost). Prime NEVER arms -- Prime exit rule unchanged. After a breakeven_lock exit, the trade is shadow-tracked under the old fixed exit (original stop, 2.5R target, 20-bar timeout) and a 'shadow_exit' event is logged to demo log + journal; shadow never affects slot/caps/alerts and is never counted as a trade.",
+      "evidence_caveat": "Backtest V3 (2026-12-14, files/backtest_breakeven.py): Asia +45.7R vs +39.6R baseline, passes both halves but in-sample margin is only 0.1R; the same rule FAILS on Prime. One pass in 12 variant x strategy tests -- cherry-picking risk. This is an experiment, not a proven improvement. Close-confirmed breakeven and partial profit were also tested and rejected; trail-after-+2R was regime-dependent.",
+      "review_rule": "After 20 Asia closed trades under the experiment or 2027-01-11, whichever comes first: compare Asia net R vs shadow baseline net R on the SAME entries (breakeven_lock exits vs their shadow_exit counterfactuals; target/timeout/stop exits are identical under both). Keep breakeven+lock only if Asia is ahead of shadow; otherwise revert Asia to the fixed 2.5R exit. Prime untouched either way."
+    }
   },
-  "updated": "2026-12-12",
-  "version": "1.1.1",
+  "updated": "2026-12-14",
+  "version": "1.1.2",
   "watch_notes": [
-    "Watch for weak retests that reverse immediately \u2014 both live stop-outs (Dec 9, Dec 10) were retests that touched the level then reversed.",
-    "Record whether the retest bar touches an unmitigated FVG or order block \u2014 that is the context that may predict the outcome.",
+    "Watch for weak retests that reverse immediately — both live stop-outs (Dec 9, Dec 10) were retests that touched the level then reversed.",
+    "Record whether the retest bar touches an unmitigated FVG or order block — that is the context that may predict the outcome.",
     "A breakout bar with a large body (high displacement vs ATR) is an aggressive breakout; most Donchian breakouts are small closes just through the level.",
-    "Do not change the entry rule from this file \u2014 a rule change needs a backtest beating the baseline on both halves plus Naomi's go-ahead.",
+    "Do not change the entry rule from this file — a rule change needs a backtest beating the baseline on both halves plus Naomi's go-ahead.",
     "Watch Asia separately: setups/entries/exits/blocks are tagged strategy=asia in the log and journal. Compare Asia live expectancy/PF/drawdown against its weak out-of-sample backtest before trusting it; Prime stats must stay uncontaminated.",
-    "Session recaps send after EVERY session per strategy since 2026-12-12 (Naomi approved), replacing the quiet-only end-of-session notes: Prime recap 00:15-02:00 after a Mon-Fri evening, Asia recap 16:15-18:00 Mon-Fri, tagged, with setup/trade/block/expired counts and session net; quiet sessions keep the bars-processed alive proof. Recap counting windows: Prime [15:00, 24:00), Asia [04:00, 16:00); exits after the window belong to no recap (exit alert only)."
+    "Session recaps send after EVERY session per strategy since 2026-12-12 (Naomi approved), replacing the quiet-only end-of-session notes: Prime recap 00:15-02:00 after a Mon-Fri evening, Asia recap 16:15-18:00 Mon-Fri, tagged, with setup/trade/block/expired counts and session net; quiet sessions keep the bars-processed alive proof. Recap counting windows: Prime [15:00, 24:00), Asia [04:00, 16:00); exits after the window belong to no recap (exit alert only).",
+    "Asia experiment watch: 'be_armed' and 'shadow_exit' events in log/journal are NOT trades -- never count them in setups/trades/net. The experiment verdict is Asia net R vs shadow net R on the same entries."
   ]
 }

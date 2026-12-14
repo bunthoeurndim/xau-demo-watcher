@@ -16,6 +16,15 @@ stays light. Rule logic is IDENTICAL to the original:
   ASIA entries 07:00-16:00 (same rule, separate tracking, experiment
   that must prove itself). Prime claims breakouts first; one shared
   position slot; every alert/log/journal event is strategy-tagged.
+  Asia breakeven+lock experiment (2026-12-14, Naomi approved, first
+  session 2026-12-15): ASIA only -- when a closed bar's extreme
+  reaches +2R, the stop moves to entry +0.2R from the next bar
+  (backtest V3 semantics; Asia +45.7R vs +39.6R but IS margin 0.1R
+  and the same rule fails Prime, so this is an experiment, not a
+  proven improvement). Prime never arms. After a breakeven_lock
+  exit the trade is shadow-tracked under the old fixed exit and a
+  shadow_exit event logged, so the experiment is judged against
+  its own counterfactual on identical entries.
 Feeds the demo auto-trader: state in $DATA_DIR/demo_state.json, log in
 $DATA_DIR/demo_paper_trades.jsonl. Telegram alerts are tagged DEMO and
 sent direct to api.telegram.org (see telegram.py). No Muse helper.
@@ -80,6 +89,16 @@ STRATEGIES = {
              "window_text": "07:00–16:00"},
 }
 STRATEGY_ORDER = ("prime", "asia")  # Prime has claim/entry priority
+
+# Asia-only breakeven+lock experiment (2026-12-14, Naomi approved).
+# Backtest V3 semantics (files/backtest_breakeven.py): a closed bar
+# whose extreme reaches +2R arms the lock; the moved stop (entry
+# +0.2R) is in force from the NEXT bar; on any bar the stop in force
+# at bar start is checked first (both-touch = stop first), and
+# arming is evaluated only when no exit occurred that bar.
+BE_STRATEGY = "asia"
+BE_TRIGGER_R = 2.0
+BE_LOCK_R = 0.2
 
 
 def state_path():
@@ -579,16 +598,25 @@ def window_reaches_session(t, strat):
 def empty_state():
     return {"last_bar": None,
             "strategies": {tag: {"pending": None, "active": None}
-                           for tag in STRATEGY_ORDER}}
+                           for tag in STRATEGY_ORDER},
+            # Shadow counterfactuals (Asia breakeven+lock experiment):
+            # trades exited at the lock, still tracked under the old
+            # fixed exit until shadow target/stop/timeout.
+            "shadow": []}
 
 
 def normalize_state(state):
     """Coerce any historical state shape to the current one, in place:
     {last_bar, strategies: {prime: {pending, active},
-                            asia: {pending, active}}}.
+                            asia: {pending, active}},
+     shadow: [...]}.
     Old-format {last_bar, pending, active} maps pending/active to
     Prime (Asia empty), so a live Prime pending/active survives the
-    redeploy. Missing/partial/corrupt pieces fail open to empty."""
+    redeploy. A pre-experiment state has no "shadow" list and its
+    Asia active has no be_armed/be_stop: both migrate to empty /
+    not-armed, so a live Asia trade simply starts unarmed. Prime
+    slots gain no new fields. Missing/partial/corrupt pieces fail
+    open to empty."""
     if not isinstance(state, dict):
         state = {}
     strategies = state.get("strategies")
@@ -597,6 +625,10 @@ def normalize_state(state):
         # Old format: top-level pending/active belong to Prime.
         strategies["prime"] = {"pending": state.get("pending"),
                                "active": state.get("active")}
+    shadow = state.get("shadow")
+    if not isinstance(shadow, list):
+        shadow = []
+    shadow = [s for s in shadow if isinstance(s, dict)]
     out = {}
     for tag in STRATEGY_ORDER:
         s = strategies.get(tag)
@@ -606,6 +638,9 @@ def normalize_state(state):
         for slot in (pending, active):
             if isinstance(slot, dict):
                 slot.setdefault("strategy", tag)
+        if tag == BE_STRATEGY and isinstance(active, dict):
+            active.setdefault("be_armed", False)
+            active.setdefault("be_stop", None)
         # Reuse the slot dicts so references held by callers stay live.
         s["pending"], s["active"] = pending, active
         out[tag] = s
@@ -613,6 +648,7 @@ def normalize_state(state):
     state.clear()
     state["last_bar"] = last_bar
     state["strategies"] = out
+    state["shadow"] = shadow
     return state
 
 
@@ -779,7 +815,8 @@ def demo_digest_text(state):
         if exits:
             parts = []
             for e in exits:
-                icon = "🎯" if e["outcome"] == "target" else ("🛑" if e["outcome"] == "stop" else "⏱️")
+                icon = {"target": "🎯", "stop": "🛑",
+                        "breakeven_lock": "🔒"}.get(e["outcome"], "⏱️")
                 parts.append(f"{icon} {e['side']} {e['outcome']} {e['net_R']:+.2f}R ({e['pnl_usd']:+d}$) {hhmm(e['_t'])}")
             out.append("Exits (%d): %s" % (len(exits), " · ".join(parts)))
         else:
@@ -811,10 +848,14 @@ def demo_digest_text(state):
         active = state["strategies"][tag].get("active")
         if active:
             side = "LONG" if active["dir"] == 1 else "SHORT"
+            eff_stop = (active.get("be_stop")
+                        if active.get("be_armed") and active.get("be_stop")
+                        else active["stop"])
+            lock_note = " · 🔒 lock armed" if active.get("be_armed") else ""
             open_lines.append(
                 f"{STRATEGIES[tag]['prefix']}{side} ${active['entry']:,.2f} "
-                f"(SL ${active['stop']:,.2f} · TP ${active['target']:,.2f} · "
-                f"{active.get('bars_held', 0)} bars held)")
+                f"(SL ${eff_stop:,.2f} · TP ${active['target']:,.2f} · "
+                f"{active.get('bars_held', 0)} bars held{lock_note})")
     L.append("📌 Open: " + (" · ".join(open_lines) if open_lines else "none"))
     L.append("")
     prime_lines, prime_r, prime_usd = session_lines(
@@ -893,35 +934,123 @@ def _alert(strat, text, bar_time, chat_id, dry_run, now):
                        dry_run, now)
 
 
-def _check_exit(tag, strat, slot, row, chat_id, dry_run, now):
-    """Exit check for one strategy's active trade on this bar."""
+def _log_shadow_exit(shadow, t, outcome, exit_price):
+    """Log the counterfactual result of a breakeven_lock trade under
+    the old fixed exit. Demo log + journal only -- never Telegram,
+    never counted as a trade (type is shadow_exit, not exit)."""
+    direction = shadow["dir"]
+    gross_r = direction * (exit_price - shadow["entry"]) / shadow["stop_dist"]
+    net_r = gross_r - COST / shadow["stop_dist"]
+    pnl = round(net_r * RISK_USD)
+    side = "LONG" if direction == 1 else "SHORT"
+    event = {"type": "shadow_exit", "strategy": BE_STRATEGY,
+             "time": fmt_dt(t), "side": side, "outcome": outcome,
+             "exit_price": round(exit_price, 2),
+             "net_R": round(net_r, 2), "pnl_usd": pnl,
+             "entry": shadow["entry"],
+             "entry_time": shadow["entry_time"]}
+    log_event(event)
+    log_journal({**event, "ctx": shadow.get("ctx")})
+
+
+def _check_shadows(state, row):
+    """Advance Asia shadow counterfactuals one bar: original stop,
+    2.5R target, 20-bar timeout from the original entry, stop first
+    on a both-touch bar (baseline semantics). Shadows never affect
+    the slot, caps, pending/active, or Telegram. Called BEFORE the
+    exit checks so a shadow spawned by this bar's breakeven_lock
+    exit is first evaluated on the NEXT bar."""
+    shadows = state.get("shadow") or []
+    if not shadows:
+        return
+    t = row["time"]
+    remaining = []
+    for sh in shadows:
+        direction = sh["dir"]
+        sh["bars_held"] = sh.get("bars_held", 0) + 1
+        hit_stop = (row["low"] <= sh["stop"]) if direction == 1 \
+            else (row["high"] >= sh["stop"])
+        hit_tgt = (row["high"] >= sh["target"]) if direction == 1 \
+            else (row["low"] <= sh["target"])
+        if hit_stop:
+            _log_shadow_exit(sh, t, "stop", sh["stop"])
+        elif hit_tgt:
+            _log_shadow_exit(sh, t, "target", sh["target"])
+        elif sh["bars_held"] >= MAX_BARS:
+            _log_shadow_exit(sh, t, "timeout", float(row["close"]))
+        else:
+            remaining.append(sh)
+    state["shadow"] = remaining
+
+
+def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
+    """Exit check for one strategy's active trade on this bar.
+    Asia only: breakeven+lock experiment -- exit checks use the stop
+    in force at bar start (the lock stop once armed, effective from
+    the bar after arming); arming (+2R wick) is evaluated only when
+    no exit occurred this bar. Prime path is unchanged."""
     a = slot.get("active")
     if not a:
         return
     t = row["time"]
     direction = a["dir"]
-    stop, target = a["stop"], a["target"]
+    armed = bool(tag == BE_STRATEGY and a.get("be_armed")
+                 and a.get("be_stop") is not None)
+    stop = a["be_stop"] if armed else a["stop"]
+    target = a["target"]
     hit_stop = (row["low"] <= stop) if direction == 1 else (row["high"] >= stop)
     hit_tgt = (row["high"] >= target) if direction == 1 else (row["low"] <= target)
     a["bars_held"] += 1
     outcome = None
     exit_price = None
     if hit_stop and hit_tgt:
-        outcome, exit_price = "stop", stop
+        outcome = "breakeven_lock" if armed else "stop"
+        exit_price = stop
     elif hit_stop:
-        outcome, exit_price = "stop", stop
+        outcome = "breakeven_lock" if armed else "stop"
+        exit_price = stop
     elif hit_tgt:
         outcome, exit_price = "target", target
     elif a["bars_held"] >= MAX_BARS:
         outcome, exit_price = "timeout", float(row["close"])
     if not outcome:
+        # No exit: Asia breakeven+lock arming (wick reaches +2R).
+        if tag == BE_STRATEGY and not a.get("be_armed"):
+            trigger = a["entry"] + direction * BE_TRIGGER_R * a["stop_dist"]
+            reached = (row["high"] >= trigger) if direction == 1 \
+                else (row["low"] <= trigger)
+            if reached:
+                be_stop = round(a["entry"]
+                                + direction * BE_LOCK_R * a["stop_dist"], 2)
+                a["be_armed"] = True
+                a["be_stop"] = be_stop
+                side = "LONG" if direction == 1 else "SHORT"
+                _alert(strat,
+                       f"🔒 Breakeven+lock armed — {side} (DEMO)\n"
+                       f"Price reached +2R on the {t:%H:%M} candle "
+                       f"(entry ${a['entry']:,.2f})\n"
+                       f"Stop moves to ${be_stop:,.2f} from the next "
+                       f"candle · target unchanged ${target:,.2f}\n"
+                       f"Worst case is now a small locked profit "
+                       f"instead of a loss.",
+                       t, chat_id, dry_run, now)
+                event = {"type": "be_armed", "strategy": tag,
+                         "time": fmt_dt(t), "side": side,
+                         "entry": a["entry"],
+                         "entry_time": a["entry_time"],
+                         "be_stop": be_stop, "target": target,
+                         "trigger_time": fmt_dt(t)}
+                log_event(event)
+                log_journal({**event, "ctx": a.get("ctx")})
         return
     gross_r = direction * (exit_price - a["entry"]) / a["stop_dist"]
     net_r = gross_r - COST / a["stop_dist"]
     pnl = round(net_r * RISK_USD)
     side = "LONG" if direction == 1 else "SHORT"
-    icon = "🎯" if outcome == "target" else ("🛑" if outcome == "stop" else "⏱️")
+    icon = {"target": "🎯", "stop": "🛑",
+            "breakeven_lock": "🔒"}.get(outcome, "⏱️")
     reason = {"target": "target hit", "stop": "stop hit",
+              "breakeven_lock": "locked profit exit (breakeven+lock)",
               "timeout": "time up (max hold)"}[outcome]
     text = (f"{icon} EXIT — {side} closed (DEMO)\n"
             f"Reason: {reason} on the {t:%H:%M} candle\n"
@@ -942,6 +1071,20 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now):
                  "entry": a["entry"], "entry_time": a["entry_time"],
                  "ctx": a.get("ctx")})
     slot["active"] = None
+    if outcome == "breakeven_lock" and state is not None:
+        # Shadow counterfactual: what the old fixed exit would have
+        # done on the same entry. Tracked in state (survives
+        # restarts/redeploys), judged at experiment review.
+        shadow = {"strategy": tag, "dir": direction,
+                  "entry": a["entry"], "stop": a["stop"],
+                  "target": a["target"], "stop_dist": a["stop_dist"],
+                  "entry_time": a["entry_time"],
+                  "bars_held": a["bars_held"], "ctx": a.get("ctx")}
+        if a["bars_held"] >= MAX_BARS:
+            # Baseline would have timed out on this same bar.
+            _log_shadow_exit(shadow, t, "timeout", float(row["close"]))
+        else:
+            state.setdefault("shadow", []).append(shadow)
 
 
 def _resolve_pending(tag, strat, slot, state, row, k, feats,
@@ -1051,6 +1194,11 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
                           "stop_dist": round(stop_dist, 2),
                           "entry_time": fmt_dt(t), "bars_held": 0,
                           "ctx": ctx}
+        if tag == BE_STRATEGY:
+            # Asia breakeven+lock experiment state (Prime active
+            # dicts gain no new fields).
+            slot["active"]["be_armed"] = False
+            slot["active"]["be_stop"] = None
         text = (f"🧪 ENTRY — {side} (DEMO)\n"
                 f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
                 f"(candle {candle_no} of {RETEST_WINDOW})\n"
@@ -1203,10 +1351,14 @@ def advance_state(ind_bars, state, now, chat_id, dry_run,
                                    or slots[tag].get("active"))
                          for tag in STRATEGY_ORDER}
 
+        # 0. Asia shadow counterfactuals first, so a shadow spawned
+        # by this bar's breakeven_lock exit starts next bar.
+        _check_shadows(state, row)
+
         # 1. Active trades: check exits first (frees the shared slot).
         for tag in STRATEGY_ORDER:
             _check_exit(tag, STRATEGIES[tag], slots[tag], row,
-                        chat_id, dry_run, now)
+                        chat_id, dry_run, now, state=state)
 
         # 2. Pending retests: Prime resolves before Asia, so Prime
         # wins the shared slot when both touch on the same bar.

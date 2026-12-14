@@ -72,7 +72,7 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.1.2-homedroid"
+VERSION = "1.1.3-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
@@ -521,6 +521,7 @@ def session_recap_text(tag, session_date):
     lines = [header, counts]
 
     outcome_words = {"target": "target hit", "stop": "stop hit",
+                     "breakeven_lock": "locked profit",
                      "timeout": "time up"}
     closed_entry_times = set()
     for ev in exits:
@@ -555,10 +556,14 @@ def session_recap_text(tag, session_date):
             entry_hhmm = (f"{watcher.parse_dt(open_entry_time):%H:%M}")
         except Exception:
             entry_hhmm = "?"
+        eff_stop = (open_trade.get("be_stop")
+                    if open_trade.get("be_armed")
+                    and open_trade.get("be_stop")
+                    else open_trade.get("stop", 0))
         lines.append(
             f"• Still open: {side} {entry_hhmm} @ "
             f"${open_trade.get('entry', 0):,.2f} · "
-            f"stop ${open_trade.get('stop', 0):,.2f} · "
+            f"stop ${eff_stop:,.2f} · "
             f"target ${open_trade.get('target', 0):,.2f} "
             "(not in net)")
 
