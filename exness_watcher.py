@@ -162,28 +162,48 @@ def usd_bias():
 
 
 def fetch_candles():
-    """Last ~120 M15 bid bars from the demo account's Exness feed.
-    Returns a list of bar dicts sorted by time (Phnom Penh)."""
+    """M15 bid bars from the demo account's Exness feed, sorted by
+    time (Phnom Penh). Window is 120h so Friday bars survive the
+    weekend: Donchian(30)/ATR(14) must be defined on Monday morning
+    (2026-12-14 bug: 30h window held only Monday bars, every bar had
+    no level, Asia ran blind). Falls back to the old 30h/120 fetch if
+    the wide fetch fails or returns only stale bars (e.g. an API count
+    cap truncating from the start of the window)."""
     creds = load_credentials(creds_path())
     client = ExnessClient(creds=creds)
-    from_dt = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    status, res = client.get_candles("XAUUSD", timeframe="M15", price_type="bid",
-                                     count=120, from_dt=from_dt)
-    if status != 200:
-        raise RuntimeError(f"Exness candles failed ({status}): {res}")
-    bars = res.get("candles", [])
-    if not bars:
-        raise RuntimeError("Exness returned no candles")
-    out = []
-    for b in bars:
-        out.append({
-            "time": parse_dt(b["time"]),
-            "open": float(b["open"]), "high": float(b["high"]),
-            "low": float(b["low"]), "close": float(b["close"]),
-            "volume": float(b["volume"]) if b.get("volume") is not None else 0.0,
-        })
-    out.sort(key=lambda b: b["time"])
-    return out
+    for hours, count in ((120, 480), (30, 120)):
+        from_dt = (datetime.now(timezone.utc)
+                   - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        status, res = client.get_candles("XAUUSD", timeframe="M15",
+                                         price_type="bid", count=count,
+                                         from_dt=from_dt)
+        if status != 200:
+            if hours == 30:
+                raise RuntimeError(f"Exness candles failed ({status}): {res}")
+            print(f"wide candle fetch failed ({status}), falling back",
+                  file=sys.stderr)
+            continue
+        bars = res.get("candles", [])
+        if not bars:
+            if hours == 30:
+                raise RuntimeError("Exness returned no candles")
+            continue
+        out = []
+        for b in bars:
+            out.append({
+                "time": parse_dt(b["time"]),
+                "open": float(b["open"]), "high": float(b["high"]),
+                "low": float(b["low"]), "close": float(b["close"]),
+                "volume": float(b["volume"]) if b.get("volume") is not None else 0.0,
+            })
+        out.sort(key=lambda b: b["time"])
+        # Weekend gap Fri close -> Mon open is ~55h; a newest bar older
+        # than 60h means truncation, not a closed market.
+        if hours == 120 and (now_pp() - out[-1]["time"]) > timedelta(hours=60):
+            print("wide candle fetch returned only stale bars, falling back",
+                  file=sys.stderr)
+            continue
+        return out
 
 
 def compute_indicators(bars):
@@ -925,7 +945,7 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now):
 
 
 def _resolve_pending(tag, strat, slot, state, row, k, feats,
-                     chat_id, dry_run, now):
+                     chat_id, dry_run, now, live_batch=False):
     """Retest resolution for one strategy's pending setup on this bar:
     entry, no-trade (outside session / stop too small / dollar filter
     / shared slot occupied), expiry, or mid-window progress note."""
@@ -940,6 +960,22 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
     candle_no = int((t - parse_dt(p["signal_time"])).total_seconds() // 900)
     touched = (row["low"] <= p["level"]) if direction == 1 else (row["high"] >= p["level"])
     expired = t > parse_dt(p["deadline"])
+    if touched and live_batch and (now - t) > timedelta(hours=1):
+        # Retest touched on a backlog bar during catch-up: the entry
+        # price is history, not tradeable now. Skip honestly instead
+        # of creating a retroactive paper trade / stale demo order.
+        log_event({"type": "skipped", "strategy": tag,
+                   "time": fmt_dt(t), "side": side,
+                   "reason": "catch_up", "level": p["level"]})
+        _alert(strat,
+               f"⛔ NO TRADE — {side} skipped (DEMO)\n"
+               f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
+               f"(candle {candle_no} of {RETEST_WINDOW})\n"
+               f"Reason: found in catch-up after a gap; entry price "
+               f"is no longer live.",
+               t, chat_id, dry_run, now)
+        slot["pending"] = None
+        return
     if touched and in_session(t, strat):
         entry = float(row["close"])
         stop_dist = p["atr"]
@@ -1114,7 +1150,8 @@ def _claim_setup(tag, strat, slot, row, k, feats, direction,
                  "atr": round(atr, 2), "ctx": ctx})
 
 
-def advance_state(ind_bars, state, now, chat_id, dry_run):
+def advance_state(ind_bars, state, now, chat_id, dry_run,
+                  catch_up_guard=True):
     """Run the v13 state machines (Prime + Asia in parallel) over
     closed bars newer than state['last_bar']. Mutates and saves state,
     logs events, sends alerts. Returns (state, processed_count).
@@ -1139,6 +1176,11 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
     if not new_bars:
         print(f"no new bars since {state['last_bar']}")
         return state, 0
+    # Live batch = newest closed bar is fresh. Only then does the
+    # catch-up guard apply (backlog bars can't claim/entry). Bulk
+    # historical replays pass catch_up_guard=False explicitly.
+    live_batch = (catch_up_guard
+                  and (now - closed[-1]["time"]) <= timedelta(hours=1))
 
     # Perception context (FVG/OB/displacement) over the closed bars.
     # Built once per run; queries are point-in-time correct (a zone is
@@ -1149,6 +1191,12 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
         k = start_idx + j
         t = row["time"]
         if row.get("upper") is None or row.get("atr") is None:
+            # Cannot evaluate this bar (not enough history in the
+            # fetch window), but still advance the marker: freezing
+            # last_bar here made every run reprocess the same bars
+            # (2026-12-14 Monday bug).
+            state["last_bar"] = fmt_dt(t)
+            save_state(state)
             continue
         slots = state["strategies"]
         busy_at_start = {tag: bool(slots[tag].get("pending")
@@ -1164,7 +1212,8 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
         # wins the shared slot when both touch on the same bar.
         for tag in STRATEGY_ORDER:
             _resolve_pending(tag, STRATEGIES[tag], slots[tag], state,
-                             row, k, feats, chat_id, dry_run, now)
+                             row, k, feats, chat_id, dry_run, now,
+                             live_batch=live_batch)
 
         # 3. Fresh breakout close: Prime claims first if its retest
         # window can reach prime (exactly as before, including
@@ -1177,6 +1226,11 @@ def advance_state(ind_bars, state, now, chat_id, dry_run):
             direction = 1
         elif row["close"] < row["lower"]:
             direction = -1
+        # Catch-up guard: backlog bars (phone was down / feed gap)
+        # still resolve exits and pending retests above, but only a
+        # fresh bar may claim a new setup -- no stale alerts/orders.
+        if direction and live_batch and (now - t) > timedelta(hours=1):
+            direction = 0
         if direction:
             for tag in STRATEGY_ORDER:
                 if busy_at_start[tag]:
