@@ -144,7 +144,8 @@ class TestStateMachine(unittest.TestCase):
         # Rewind to just before the breakout bar and replay.
         state = {"last_bar": w.fmt_dt(ind[39]["time"]),
                  "pending": None, "active": None}
-        w.advance_state(ind, state, now, "7989720061", True)
+        w.advance_state(ind, state, now, "7989720061", True,
+                        catch_up_guard=False)  # bulk replay
         events = []
         logp = Path(self.tmp.name) / "demo_paper_trades.jsonl"
         if logp.exists():
@@ -230,7 +231,8 @@ class TestStateMachine(unittest.TestCase):
         now = w.parse_dt("2026-12-05T02:00:00+07:00")
         buf = io.StringIO()
         with redirect_stdout(buf):
-            w.advance_state(ind, state, now, "7989720061", True)
+            w.advance_state(ind, state, now, "7989720061", True,
+                            catch_up_guard=False)  # bulk replay
         out = buf.getvalue()
         self.assertIn("STILL WAITING", out)
         self.assertIn("Candle 6 of 12", out)
@@ -358,7 +360,8 @@ class TestIntelligentBot(unittest.TestCase):
         now = w.parse_dt("2026-12-04T23:30:00+07:00")
         buf = io.StringIO()
         with redirect_stdout(buf):
-            w.advance_state(ind, state, now, "7989720061", True)
+            w.advance_state(ind, state, now, "7989720061", True,
+                            catch_up_guard=False)  # bulk replay
         out = buf.getvalue()
         self.assertIn("FVG:", out, "no context string in alerts")
         self.assertIn("disp:", out)
@@ -1604,6 +1607,56 @@ class TestParallelAsia(unittest.TestCase):
             self.assertIn("no new paper entry", buf.getvalue())
         finally:
             at.ExnessClient, at.load_credentials = orig_client, orig_creds
+
+class TestMondayCatchUp(unittest.TestCase):
+    """2026-12-14 regression: Monday fetch window held only Monday
+    bars, Donchian undefined, last_bar froze at Friday close and
+    Asia ran blind. Marker must advance past unevaluable bars, and
+    backlog bars in a live batch must not claim setups."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+        w.usd_bias = lambda: (0, None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.environ.pop("DATA_DIR", None)
+
+    def _ind(self, closes, start):
+        t0 = w.parse_dt(start)
+        bars, price = [], closes[0]
+        for i, c in enumerate(closes):
+            bars.append({"time": t0 + timedelta(minutes=15 * i),
+                         "open": price, "high": max(price, c) + 1.0,
+                         "low": min(price, c) - 1.0, "close": c})
+            price = c
+        return w.compute_indicators(bars)
+
+    def test_none_indicator_bars_advance_last_bar(self):
+        # Only 13 bars: Donchian(30) undefined for all of them.
+        ind = self._ind([3600.0] * 13, "2026-12-14T06:00:00+07:00")
+        state = {"last_bar": "2026-12-12 04:30:00+07:00",
+                 "pending": None, "active": None}
+        now = w.parse_dt("2026-12-14T09:30:00+07:00")
+        w.advance_state(ind, state, now, "7989720061", True)
+        # Last closed bar is ind[-2]; marker must reach it.
+        self.assertEqual(state["last_bar"], w.fmt_dt(ind[-2]["time"]))
+
+    def test_live_backlog_breakout_does_not_claim(self):
+        # 40 flat + breakout + flat tail; breakout bar is >1h before
+        # `now` while the newest bar is fresh (live catch-up batch).
+        closes = [3600.0] * 40 + [3620.0] + [3610.0] * 8
+        ind = self._ind(closes, "2026-12-14T00:00:00+07:00")
+        state = {"last_bar": w.fmt_dt(ind[39]["time"]),
+                 "pending": None, "active": None}
+        now = ind[-1]["time"] + timedelta(minutes=10)
+        w.advance_state(ind, state, now, "7989720061", True)
+        slots = state["strategies"]
+        self.assertIsNone(slots["prime"]["pending"])
+        self.assertIsNone(slots["asia"]["pending"])
+        self.assertEqual(state["last_bar"], w.fmt_dt(ind[-2]["time"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
