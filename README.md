@@ -41,6 +41,23 @@ both SL+TP sent with TP preserved — verified live on demo
 2026-12-14, watcher v1.1.4) and verifies via snapshot; on failure it
 falls back to closing via API on the paper `breakeven_lock` exit.
 
+**Fill slippage guard + fill-relative SL/TP** (approved 2026-12-15,
+watcher v1.1.8, after the first live demo fill slipped 0.74R and
+stretched real risk $92.72 → $161 with RR ~1.0): every demo order
+records its actual fill (`open_price` from the snapshot) and
+slippage vs the paper entry in trader state/log (`fill_recorded`).
+A NEW order whose |slippage| exceeds 0.3R (stop distance) is closed
+immediately (`slippage_close`; paper record unchanged, no re-entry);
+smaller slippage beyond $0.05 re-anchors SL/TP to the fill price at
+the planned distances (`fill_adjusted`, sltp-order PATCH + snapshot
+verify), restoring planned risk/RR. Existing open positions are
+reconciled the same way each cycle, idempotently (`fill_adjusted`
+flag), and are never guard-closed retroactively; when the Asia lock
+is armed the lock stop wins and only the target is re-anchored.
+PATCH/verify failure keeps the original SL/TP, warns once, and
+retries next cycle. Dry-run logs `would_adjust` /
+`would_close_slippage` and writes nothing.
+
 **Chart snapshots** (approved 2026-12-14, watcher v1.1.5; event
 drawings v1.1.7): after a setup, progress (candle 6), entry,
 breakeven-lock or exit alert is actually sent — stale-suppressed

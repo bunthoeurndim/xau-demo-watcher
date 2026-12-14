@@ -384,7 +384,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.6")
+        self.assertEqual(m.get("version"), "1.1.7")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -497,7 +497,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.6", text)
+        self.assertIn("brain v1.1.7", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -2087,6 +2087,208 @@ class TestStopMovement(unittest.TestCase):
             fake, open_pos, active, True, logs.append, notes.append))
         self.assertEqual(fake.modify_calls, [])
         self.assertEqual(logs, [])
+
+
+class TestFillSlippage(unittest.TestCase):
+    """Fill-relative SL/TP + 0.3R slippage guard (2026-12-15).
+    Incident: Prime SHORT paper 3677.90/stop 3689.49/target
+    3648.93 filled 3669.321 (0.74R) -> real risk $161, RR ~1.0.
+    Fake clients only -- no network, no orders."""
+
+    def _fake(self, fill="3669.321", stop="3689.490", tp="3648.930",
+              modify_ok=True):
+        class Fake:
+            def __init__(self):
+                self.modify_calls = []
+                self.close_calls = []
+                self.snap = {
+                    "positions": [{"position_id": "27794269",
+                                   "open_price": fill}],
+                    "orders": [{"order_type": "sltp", "order_id": 9,
+                                "position_id": "27794269",
+                                "stop_loss_price": stop,
+                                "take_profit_price": tp}]}
+            def get_snapshot(self):
+                return 200, self.snap
+            def modify_sltp(self, position_id, new_stop, new_tp,
+                            idempotency_key=None):
+                self.modify_calls.append(
+                    (position_id, new_stop, new_tp, idempotency_key))
+                if not modify_ok:
+                    return {"ok": False, "error": "patch_failed_400",
+                            "status": 400, "ack": {}}
+                self.snap["orders"][0]["stop_loss_price"] = f"{new_stop:.3f}"
+                self.snap["orders"][0]["take_profit_price"] = f"{new_tp:.3f}"
+                return {"ok": True, "already": False, "order_id": 9}
+            def close_position(self, position_id, idempotency_key=None):
+                self.close_calls.append((position_id, idempotency_key))
+                return 202, {"ok": 1}
+        return Fake()
+
+    def _incident(self):
+        # Trader state exactly as the pre-fix code wrote it.
+        open_pos = {"position_id": "27794269",
+                    "entry_time": "2026-12-14 23:00:00+07:00",
+                    "side": "SHORT", "strategy": "prime",
+                    "close_key": "close-prime-x-sell"}
+        active = {"dir": -1, "entry": 3677.9, "stop": 3689.49,
+                  "target": 3648.93,
+                  "entry_time": open_pos["entry_time"]}
+        return open_pos, active
+
+    def test_client_modify_sltp_both_fields_and_already(self):
+        import exness_client as ec
+        c = ec.ExnessClient(creds={
+            "api_key": "test", "private_key": "00" * 64,
+            "account_id": "30000281018",
+            "gateway": "https://api.exness.com"})
+        snap = {"positions": [{"position_id": 27794269}],
+                "orders": [{"order_type": "sltp", "order_id": 9,
+                            "position_id": 27794269,
+                            "stop_loss_price": "3689.490",
+                            "take_profit_price": "3648.930"}]}
+        c.get_snapshot = lambda: (200, snap)
+        calls = []
+        c._request_ap = lambda method, path, body=None, \
+            idempotency_key="": (calls.append(
+                (method, path, body, idempotency_key)) or (202, {"ok": 1}))
+        res = c.modify_sltp(27794269, 3680.911, 3640.351,
+                            idempotency_key="fill-adjust-test")
+        self.assertTrue(res["ok"])
+        self.assertEqual(calls[0][2], {"stop_loss_price": "3680.911",
+                                       "take_profit_price": "3640.351"})
+        # Both already at target: no PATCH. Stop-only match still PATCHes.
+        snap["orders"][0].update(stop_loss_price="3680.911",
+                                 take_profit_price="3640.351")
+        res = c.modify_sltp(27794269, 3680.911, 3640.351)
+        self.assertTrue(res["already"])
+        self.assertEqual(len(calls), 1)
+        res = c.modify_sltp(27794269, 3680.911, 3639.0)
+        self.assertFalse(res["already"])
+        self.assertEqual(len(calls), 2)
+
+    def test_reconciliation_fixes_incident_position_once(self):
+        import auto_trader as at
+        open_pos, active = self._incident()
+        fake = self._fake()
+        logs, notes = [], []
+        changed = at.handle_fill_reconciliation(
+            fake, open_pos, active, True, logs.append, notes.append)
+        self.assertTrue(changed)
+        # 0.74R slippage but existing position is adjusted, NOT closed.
+        self.assertEqual(fake.close_calls, [])
+        self.assertEqual(len(fake.modify_calls), 1)
+        _, new_stop, new_tp, key = fake.modify_calls[0]
+        self.assertAlmostEqual(new_stop, 3680.911)   # fill + 11.59
+        self.assertAlmostEqual(new_tp, 3640.351)     # fill - 28.97
+        self.assertIn("fill-adjust-prime-", key)
+        self.assertEqual(logs[0]["action"], "fill_adjusted")
+        self.assertAlmostEqual(logs[0]["slippage"], -8.579, places=3)
+        self.assertAlmostEqual(open_pos["fill_price"], 3669.321)
+        self.assertTrue(open_pos["fill_adjusted"])
+        self.assertIn("re-anchored", notes[0])
+        # Idempotent across cycles/restarts (flag persisted in state).
+        changed = at.handle_fill_reconciliation(
+            fake, open_pos, active, True, logs.append, notes.append)
+        self.assertFalse(changed)
+        self.assertEqual(len(fake.modify_calls), 1)
+        self.assertEqual(len(logs), 1)
+
+    def test_fill_equals_paper_no_adjust(self):
+        import auto_trader as at
+        open_pos, active = self._incident()
+        fake = self._fake(fill="3677.900")
+        logs, notes = [], []
+        changed = at.handle_fill_reconciliation(
+            fake, open_pos, active, True, logs.append, notes.append)
+        self.assertTrue(changed)  # flag + fill recorded
+        self.assertEqual(fake.modify_calls, [])
+        self.assertEqual(logs, [])
+        self.assertEqual(notes, [])
+        self.assertTrue(open_pos["fill_adjusted"])
+        self.assertEqual(open_pos["slippage"], 0.0)
+
+    def test_long_small_slippage_adjusts_both(self):
+        import auto_trader as at
+        open_pos = {"position_id": "27794269", "strategy": "asia",
+                    "entry_time": "2026-12-15 10:00:00+07:00",
+                    "side": "LONG"}
+        active = {"dir": 1, "entry": 3600.0, "stop": 3590.0,
+                  "target": 3625.0, "entry_time": open_pos["entry_time"]}
+        fake = self._fake(fill="3602.000", stop="3590.000", tp="3625.000")
+        logs, notes = [], []
+        at.handle_fill_reconciliation(
+            fake, open_pos, active, True, logs.append, notes.append)
+        _, new_stop, new_tp, _ = fake.modify_calls[0]
+        self.assertEqual((new_stop, new_tp), (3592.0, 3627.0))
+        self.assertEqual(logs[0]["action"], "fill_adjusted")
+
+    def test_guard_threshold_strictly_beyond_0_3r(self):
+        import auto_trader as at
+        self.assertFalse(at.slippage_guard_trips(3.0, 10.0))   # =0.3R
+        self.assertFalse(at.slippage_guard_trips(-3.0, 10.0))
+        self.assertTrue(at.slippage_guard_trips(3.01, 10.0))
+        self.assertTrue(at.slippage_guard_trips(-8.579, 11.59))  # incident
+        self.assertFalse(at.slippage_guard_trips(0.0, 10.0))
+
+    def test_be_armed_lock_stop_wins_target_only(self):
+        import auto_trader as at
+        open_pos = {"position_id": "27794269", "strategy": "asia",
+                    "entry_time": "2026-12-15 10:00:00+07:00",
+                    "side": "SHORT"}
+        active = {"dir": -1, "entry": 3689.46, "stop": 3697.68,
+                  "target": 3668.91, "be_armed": True,
+                  "be_stop": 3687.82,
+                  "entry_time": open_pos["entry_time"]}
+        # Lock already moved server-side; fill slipped to 3685.00.
+        fake = self._fake(fill="3685.000", stop="3687.820", tp="3668.910")
+        logs, notes = [], []
+        at.handle_fill_reconciliation(
+            fake, open_pos, active, True, logs.append, notes.append)
+        _, send_stop, send_tp, _ = fake.modify_calls[0]
+        self.assertEqual(send_stop, 3687.82)        # lock untouched
+        self.assertAlmostEqual(send_tp, 3664.45)    # 3685 - 20.55
+        self.assertTrue(logs[0]["be_armed"])
+
+    def test_patch_failure_warns_once_flag_unset_retries(self):
+        import auto_trader as at
+        open_pos, active = self._incident()
+        fake = self._fake(modify_ok=False)
+        logs, notes = [], []
+        at.handle_fill_reconciliation(
+            fake, open_pos, active, True, logs.append, notes.append)
+        self.assertEqual(logs[0]["action"], "fill_adjust_failed")
+        self.assertNotIn("fill_adjusted", open_pos)
+        self.assertEqual(len(notes), 1)
+        at.handle_fill_reconciliation(
+            fake, open_pos, active, True, logs.append, notes.append)
+        self.assertEqual(len(logs), 2)          # retry logged
+        self.assertEqual(len(notes), 1)         # warned once
+        self.assertEqual(len(fake.modify_calls), 2)
+
+    def test_dry_run_would_adjust_and_would_close_no_writes(self):
+        import auto_trader as at
+        open_pos, active = self._incident()
+        open_pos["fill_price"] = 3675.0
+        fake = self._fake()
+        logs, notes = [], []
+        changed = at.handle_fill_reconciliation(
+            fake, open_pos, active, False, logs.append, notes.append)
+        self.assertTrue(changed)
+        self.assertEqual(logs[0]["action"], "would_adjust")
+        self.assertEqual(fake.modify_calls, [])
+        self.assertEqual(fake.close_calls, [])
+        # Pending guard close in dry-run: would_close_slippage only.
+        open_pos, active = self._incident()
+        open_pos.update(fill_price=3669.321, slippage=-8.579,
+                        slippage_r=0.7402, slippage_guard_close=True)
+        logs, notes = [], []
+        changed = at.handle_fill_reconciliation(
+            fake, open_pos, active, False, logs.append, notes.append)
+        self.assertTrue(changed)
+        self.assertEqual(logs[0]["action"], "would_close_slippage")
+        self.assertTrue(open_pos["slippage_closed"])
+        self.assertEqual(fake.close_calls, [])
 
 
 class TestChartSnapshots(unittest.TestCase):

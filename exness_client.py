@@ -325,6 +325,64 @@ class ExnessClient:
         return self._request_ap("DELETE", path,
                                 idempotency_key=idempotency_key)
 
+    def modify_sltp(self, position_id, new_stop_loss_price,
+                    new_take_profit_price, idempotency_key=None):
+        """Move BOTH stop loss and take profit server-side by
+        PATCH-ing the attached "sltp" order (verified live on demo
+        2026-12-14; body carries both prices as 3dp strings).
+
+        Used for fill-relative SL/TP after slippage (2026-12-15):
+        planned distances are re-anchored to the actual fill price.
+        Returns {ok, order_id, old_stop, new_stop, old_take_profit,
+        take_profit_price, already, status, ack, error}. "already"
+        means both prices were already at the requested values and
+        no PATCH was sent (idempotent). No blind retry."""
+        result = {"ok": False, "order_id": None, "old_stop": None,
+                  "new_stop": float(new_stop_loss_price),
+                  "old_take_profit": None,
+                  "take_profit_price": float(new_take_profit_price),
+                  "already": False, "status": None, "ack": None,
+                  "error": None}
+        status, snap = self.get_snapshot()
+        if status != 200:
+            result["error"] = f"snapshot_failed_{status}"
+            result["status"] = status
+            result["ack"] = snap
+            return result
+        sltp = find_sltp_order(snap, position_id)
+        if sltp is None:
+            result["error"] = "sltp_order_not_found"
+            return result
+        result["order_id"] = sltp.get("order_id")
+        try:
+            result["old_stop"] = float(sltp["stop_loss_price"])
+            result["old_take_profit"] = float(sltp["take_profit_price"])
+        except (KeyError, TypeError, ValueError):
+            result["error"] = "sltp_prices_unparseable"
+            return result
+        if (abs(result["old_stop"] - result["new_stop"]) <= 0.001
+                and abs(result["old_take_profit"]
+                        - result["take_profit_price"]) <= 0.001):
+            result["ok"] = True
+            result["already"] = True
+            return result
+        if idempotency_key is None:
+            idempotency_key = f"modify-sltp-{position_id}-{int(time.time() * 1000)}"
+        idempotency_key = sanitize_key(idempotency_key)
+        body = {"stop_loss_price": f"{result['new_stop']:.3f}",
+                "take_profit_price": f"{result['take_profit_price']:.3f}"}
+        path = (f"/v1/trading/accounts/{self.account_id}"
+                f"/orders/{result['order_id']}")
+        status, ack = self._request_ap("PATCH", path, body=body,
+                                       idempotency_key=idempotency_key)
+        result["status"] = status
+        result["ack"] = ack
+        if status in (200, 202):
+            result["ok"] = True
+        else:
+            result["error"] = f"patch_failed_{status}"
+        return result
+
     def modify_stop_loss(self, position_id, new_stop_loss_price,
                          take_profit_price=None, idempotency_key=None):
         """Move an open position's stop loss server-side.

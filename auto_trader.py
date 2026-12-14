@@ -35,7 +35,19 @@ be_stop_move_failed. On any failure the fallback stays: the demo
 position keeps its stop and is closed via the API when the paper
 breakeven_lock exit fires (existing reconciliation: paper owner gone
 + demo position still open -> close; already-closed server-side is a
-no-op). Prime positions are never modified.
+no-op). Prime positions are never modified by the lock logic.
+
+Fill slippage (2026-12-15, Master B approved after the first live
+demo fill slipped 0.74R and stretched real risk $92.72 -> $161 with
+RR ~1.0): the actual fill price (snapshot position open_price) is
+recorded for every demo order. New orders: slippage beyond 0.3R
+(stop_dist) closes the demo position immediately (paper record
+unchanged); smaller slippage beyond $0.05 re-anchors SL/TP to the
+fill price at the planned distances via sltp PATCH + snapshot
+verify. Existing open positions are reconciled the same way each
+cycle (never guard-closed retroactively), idempotently; when the
+Asia lock is armed the lock stop wins and only the target is
+re-anchored.
 
 Usage:
   auto_trader.py [--config config_demo.json]
@@ -71,6 +83,11 @@ GATE_CONFIG = HERE / "risk_gate" / "gate_config.json"
 # same rule, separate tracking, one shared position slot, combined
 # daily caps (enforced by the risk gate over the shared paper log).
 STRATEGY_PREFIX = {"prime": "🟢 PRIME · ", "asia": "🟡 ASIA · "}
+# Fill slippage (2026-12-15): guard closes a NEW demo position when
+# |fill - paper entry| exceeds this fraction of the stop distance;
+# smaller slippage beyond FILL_ADJUST_EPS re-anchors SL/TP to fill.
+SLIPPAGE_GUARD_R = 0.3
+FILL_ADJUST_EPS = 0.05
 
 
 def fmt_price(x):
@@ -182,6 +199,281 @@ def paper_actives(paper):
         return out
     return {"prime": paper.get("active") if isinstance(paper, dict) else None,
             "asia": None}
+
+
+def slippage_guard_trips(slippage, stop_dist):
+    """New-order guard: strictly beyond 0.3R closes; exactly 0.3R
+    is kept (and re-anchored)."""
+    return stop_dist > 0 and abs(slippage) > SLIPPAGE_GUARD_R * stop_dist
+
+
+def position_fill_price(position):
+    """Actual fill price from a snapshot position, or None.
+    Documented field is open_price (decimal string); fallbacks are
+    defensive only. A zero/missing price means unknown, never 0."""
+    if not isinstance(position, dict):
+        return None
+    for key in ("open_price", "entry_price", "average_price",
+                "avg_price", "fill_price"):
+        try:
+            value = float(position[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def planned_levels(open_pos, owner_active):
+    """(direction, paper_entry, stop, target) for the demo position,
+    from the owning paper trade, falling back to values stored in
+    trader state at placement. None when unknowable."""
+    src = owner_active if isinstance(owner_active, dict) else {}
+    try:
+        direction = int(src.get("dir") or open_pos.get("dir")
+                        or (1 if open_pos.get("side") == "LONG" else -1))
+        entry = float(src.get("entry", open_pos.get("paper_entry")))
+        stop = float(src.get("stop", open_pos.get("planned_stop")))
+        target = float(src.get("target", open_pos.get("planned_target")))
+    except (TypeError, ValueError):
+        return None
+    if entry <= 0 or stop <= 0 or target <= 0:
+        return None
+    return direction, entry, stop, target
+
+
+def fill_relative_levels(direction, fill, stop_dist, target_dist):
+    """SL/TP re-anchored to the fill at the planned distances."""
+    if direction == 1:
+        return (round(fill - stop_dist, 3), round(fill + target_dist, 3))
+    return (round(fill + stop_dist, 3), round(fill - target_dist, 3))
+
+
+def record_fill(open_pos, fill, paper_entry, stop_dist):
+    """Store fill + slippage on the trader-state position record."""
+    slippage = round(fill - paper_entry, 3)
+    open_pos["fill_price"] = fill
+    open_pos["paper_entry"] = paper_entry
+    open_pos["slippage"] = slippage
+    open_pos["slippage_r"] = (round(abs(slippage) / stop_dist, 4)
+                              if stop_dist else None)
+    return slippage
+
+
+def handle_fill_reconciliation(client, open_pos, owner_active, live,
+                               log, notify):
+    """Re-anchor demo SL/TP to the actual fill price (2026-12-15).
+
+    State-based and idempotent like the BE stop-move: runs each
+    cycle for the open demo position until fill_adjusted is flagged,
+    so it also fixes a position opened before this code existed
+    (risk/RR restored, position NOT closed -- the slippage guard
+    applies to new orders only, at placement). When the Asia lock
+    is armed, the lock stop wins: only the target is re-anchored
+    and the stop is sent unchanged. Failure keeps the original
+    SL/TP, warns once, and retries next cycle (flag unset,
+    deterministic idempotency key). Dry-run logs would_adjust from
+    stored fill data, no API write. Returns True when open_pos
+    flags changed (caller saves state); sets
+    open_pos["slippage_closed"] when a pending guard close (placed
+    order whose immediate close failed) finally succeeds."""
+    if not open_pos or not owner_active:
+        return False
+    strategy = str(open_pos.get("strategy", "prime"))
+    prefix = STRATEGY_PREFIX.get(strategy, "")
+    entry_time = open_pos.get("entry_time")
+    levels = planned_levels(open_pos, owner_active)
+    if levels is None:
+        return False
+    direction, paper_entry, planned_stop, planned_target = levels
+    stop_dist = abs(paper_entry - planned_stop)
+    target_dist = abs(planned_target - paper_entry)
+    if stop_dist <= 0 or target_dist <= 0:
+        return False
+    be_armed = bool(owner_active.get("be_armed")
+                    and owner_active.get("be_stop") is not None)
+
+    # Pending guard close from placement (immediate close failed):
+    # retry the close before any SL/TP adjustment.
+    if open_pos.get("slippage_guard_close") and not live:
+        log({"action": "would_close_slippage", "strategy": strategy,
+             "position_id": open_pos.get("position_id"),
+             "entry_time": entry_time, "paper_entry": paper_entry,
+             "fill_price": open_pos.get("fill_price"),
+             "slippage": open_pos.get("slippage"),
+             "slippage_r": open_pos.get("slippage_r"),
+             "guard_r": SLIPPAGE_GUARD_R,
+             "note": "dry-run: no real position exists"})
+        notify(f"{prefix}🤖 DRY-RUN would close demo position: fill "
+               f"slippage {open_pos.get('slippage_r')}R exceeds the "
+               f"{SLIPPAGE_GUARD_R}R guard. No real position exists.")
+        open_pos["slippage_closed"] = True
+        return True
+    if open_pos.get("slippage_guard_close") and live:
+        try:
+            status, ack = client.close_position(
+                open_pos["position_id"],
+                idempotency_key=f"slippage-close-{strategy}-{entry_time}")
+        except Exception as e:
+            status, ack = 0, {"exception": str(e)}
+        if status in (200, 202):
+            log({"action": "slippage_close", "strategy": strategy,
+                 "position_id": open_pos.get("position_id"),
+                 "entry_time": entry_time, "paper_entry": paper_entry,
+                 "fill_price": open_pos.get("fill_price"),
+                 "slippage": open_pos.get("slippage"),
+                 "slippage_r": open_pos.get("slippage_r"),
+                 "close_status": status, "ack": ack, "retry": True})
+            notify(f"{prefix}⛔ Demo position closed: fill slippage "
+                   f"{open_pos.get('slippage_r')}R exceeded the "
+                   f"{SLIPPAGE_GUARD_R}R guard. Paper record unchanged.")
+            open_pos["slippage_closed"] = True
+            return True
+        log({"action": "slippage_close_failed", "strategy": strategy,
+             "position_id": open_pos.get("position_id"),
+             "entry_time": entry_time, "close_status": status,
+             "ack": ack, "retry": True})
+        return False
+
+    if open_pos.get("fill_adjusted"):
+        return False
+
+    if not live:
+        fill = open_pos.get("fill_price")
+        if fill is None:
+            return False  # no real fill exists in dry-run
+        fill = float(fill)
+        new_stop, new_target = fill_relative_levels(
+            direction, fill, stop_dist, target_dist)
+        if be_armed:
+            new_stop = float(owner_active["be_stop"])
+        log({"action": "would_adjust", "strategy": strategy,
+             "position_id": open_pos.get("position_id"),
+             "entry_time": entry_time, "paper_entry": paper_entry,
+             "fill_price": fill,
+             "slippage": round(fill - paper_entry, 3),
+             "new_stop": new_stop, "new_target": new_target,
+             "be_armed": be_armed,
+             "note": "dry-run: no real position exists"})
+        notify(f"{prefix}🤖 DRY-RUN would re-anchor demo SL/TP to "
+               f"fill ${fill:,.2f}: SL ${new_stop:,.2f}, "
+               f"TP ${new_target:,.2f}. No real position exists.")
+        open_pos["fill_adjusted"] = True
+        return True
+
+    # Live: server-side truth from a fresh snapshot.
+    try:
+        status, snap = client.get_snapshot()
+    except Exception:
+        return False
+    if status != 200 or not isinstance(snap, dict):
+        return False
+    position = next(
+        (p for p in (snap.get("positions") or [])
+         if str(p.get("position_id")) == str(open_pos.get("position_id"))),
+        None)
+    if position is None:
+        return False  # closed server-side; exit path reconciles
+    fill = position_fill_price(position)
+    if fill is None:
+        if not open_pos.get("fill_unknown_notified"):
+            log({"action": "fill_price_unknown", "strategy": strategy,
+                 "position_id": open_pos.get("position_id"),
+                 "entry_time": entry_time,
+                 "note": "snapshot position has no open_price; "
+                         "SL/TP left at planned prices"})
+            open_pos["fill_unknown_notified"] = True
+            return True
+        return False
+    slippage = record_fill(open_pos, fill, paper_entry, stop_dist)
+    sltp = find_sltp_order(snap, open_pos["position_id"])
+    if sltp is None:
+        if not open_pos.get("fill_adjust_notified"):
+            log({"action": "fill_adjust_failed", "strategy": strategy,
+                 "position_id": open_pos.get("position_id"),
+                 "entry_time": entry_time, "paper_entry": paper_entry,
+                 "fill_price": fill, "slippage": slippage,
+                 "reason": "sltp_order_not_found"})
+            notify(f"{prefix}⚠️ Could not re-anchor demo SL/TP to "
+                   f"fill ${fill:,.2f} (sltp_order_not_found). "
+                   f"Original SL/TP kept; retrying next cycle.")
+            open_pos["fill_adjust_notified"] = True
+            return True
+        return False
+    try:
+        current_stop = float(sltp["stop_loss_price"])
+        current_target = float(sltp["take_profit_price"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    new_stop, new_target = fill_relative_levels(
+        direction, fill, stop_dist, target_dist)
+    if be_armed:
+        # Lock stop wins; never fight the BE stop-move.
+        new_stop = current_stop
+    stop_needed = (not be_armed
+                   and abs(current_stop - new_stop) > FILL_ADJUST_EPS)
+    target_needed = abs(current_target - new_target) > FILL_ADJUST_EPS
+    if not stop_needed and not target_needed:
+        # Fill matched plan (or already re-anchored): record + flag,
+        # no PATCH, no noise.
+        open_pos["fill_adjusted"] = True
+        open_pos["adjusted_stop"] = current_stop
+        open_pos["adjusted_target"] = current_target
+        return True
+    # Send both prices; the side that needs no change goes unchanged.
+    send_stop = new_stop if stop_needed else current_stop
+    send_target = new_target if target_needed else current_target
+    try:
+        res = client.modify_sltp(
+            open_pos["position_id"], send_stop, send_target,
+            idempotency_key=f"fill-adjust-{strategy}-{entry_time}")
+    except Exception as e:
+        res = {"ok": False, "error": f"exception: {e}"}
+    verified = False
+    if res.get("ok"):
+        try:
+            s2, snap2 = client.get_snapshot()
+            sltp2 = find_sltp_order(snap2, open_pos["position_id"]) \
+                if s2 == 200 else None
+            verified = bool(
+                sltp2
+                and abs(float(sltp2["stop_loss_price"]) - send_stop) <= 0.001
+                and abs(float(sltp2["take_profit_price"])
+                        - send_target) <= 0.001)
+        except Exception:
+            verified = False
+    if res.get("ok") and verified:
+        log({"action": "fill_adjusted", "strategy": strategy,
+             "position_id": open_pos.get("position_id"),
+             "entry_time": entry_time, "paper_entry": paper_entry,
+             "fill_price": fill, "slippage": slippage,
+             "slippage_r": open_pos.get("slippage_r"),
+             "old_stop": current_stop, "new_stop": send_stop,
+             "old_target": current_target, "new_target": send_target,
+             "be_armed": be_armed, "already": bool(res.get("already")),
+             "order_id": res.get("order_id")})
+        notify(f"{prefix}🎯 Demo SL/TP re-anchored to fill "
+               f"${fill:,.2f} (paper ${paper_entry:,.2f}, slippage "
+               f"${slippage:+,.2f}): SL ${send_stop:,.2f}, "
+               f"TP ${send_target:,.2f}. Planned risk/RR restored.")
+        open_pos["fill_adjusted"] = True
+        open_pos["adjusted_stop"] = send_stop
+        open_pos["adjusted_target"] = send_target
+        return True
+    reason = res.get("error") or "verify_mismatch"
+    log({"action": "fill_adjust_failed", "strategy": strategy,
+         "position_id": open_pos.get("position_id"),
+         "entry_time": entry_time, "paper_entry": paper_entry,
+         "fill_price": fill, "slippage": slippage, "reason": reason,
+         "status": res.get("status"), "ack": res.get("ack"),
+         "note": "original SL/TP kept; retry next cycle"})
+    if not open_pos.get("fill_adjust_notified"):
+        notify(f"{prefix}⚠️ Could not re-anchor demo SL/TP to fill "
+               f"${fill:,.2f} ({reason}). Original SL/TP kept; "
+               f"retrying next cycle.")
+        open_pos["fill_adjust_notified"] = True
+        return True
+    return False
 
 
 def handle_be_stop_move(client, open_pos, owner_active, live, log, notify):
@@ -411,6 +703,19 @@ def main(argv=None):
         tstate["open_position"] = None
         save_json(state_path, tstate)
 
+    # --- Fill slippage: re-anchor SL/TP to actual fill (2026-12-15).
+    # Runs before the BE stop-move so an armed lock then moves the
+    # stop preserving the fill-relative target; reconciliation itself
+    # never touches an armed lock stop. ---
+    if open_pos and owner_still_open:
+        if handle_fill_reconciliation(
+                client, open_pos, actives.get(owner), live, log,
+                lambda text: send_telegram(text, chat_id, args.print_only)):
+            if open_pos.get("slippage_closed"):
+                tstate["open_position"] = None
+                open_pos = None
+            save_json(state_path, tstate)
+
     # --- Asia breakeven+lock: move demo stop to the lock price. ---
     if open_pos and owner_still_open:
         if handle_be_stop_move(
@@ -539,16 +844,93 @@ def main(argv=None):
                            if str(p.get("position_id")) not in pre_ids]
             except Exception:
                 new_pos = []
+            fill = position_fill_price(new_pos[0]) if new_pos else None
+            slippage = slippage_r = None
+            if fill is not None:
+                slippage = round(fill - entry, 3)
+                slippage_r = round(abs(slippage) / stop_dist, 4) \
+                    if stop_dist else None
+            log({"strategy": strategy, "action": "fill_recorded",
+                 "entry_time": entry_time, "side": side, "lots": lots,
+                 "paper_entry": entry, "fill_price": fill,
+                 "slippage": slippage, "slippage_r": slippage_r,
+                 "position_id": (str(new_pos[0].get("position_id"))
+                                 if new_pos else None)})
             if new_pos:
                 tstate["open_position"] = {
                     "position_id": str(new_pos[0].get("position_id")),
                     "entry_time": entry_time, "side": side,
-                    "strategy": strategy,
+                    "strategy": strategy, "dir": direction,
+                    "paper_entry": entry, "planned_stop": stop,
+                    "planned_target": target, "lots": lots,
                     "close_key": f"close-{strategy}-{entry_time}-{api_side}"}
+                if fill is not None:
+                    record_fill(tstate["open_position"], fill, entry,
+                                stop_dist)
+            fill_note = (f" Fill ${fill:,.2f} (slippage "
+                         f"${slippage:+,.2f}, {slippage_r}R)."
+                         if fill is not None else
+                         " Fill price not in snapshot yet; "
+                         "reconciliation will check next cycle.")
             send_telegram(
                 f"{prefix}✅ AUTO {side} {lots} lots placed (operation {ack.get('operation_id')}). "
-                f"SL ${stop:,.2f}, TP ${target:,.2f}, risk ${actual_risk:,.2f}.",
+                f"SL ${stop:,.2f}, TP ${target:,.2f}, risk ${actual_risk:,.2f}."
+                + fill_note,
                 chat_id, args.print_only)
+            # Slippage guard FIRST (new orders only): beyond 0.3R the
+            # plan is too distorted to keep -- close the demo
+            # position; the paper record continues unchanged and
+            # seen-entries prevents any re-entry.
+            if (new_pos and fill is not None
+                    and slippage_guard_trips(slippage, stop_dist)):
+                open_record = tstate["open_position"]
+                try:
+                    cs, cack = client.close_position(
+                        open_record["position_id"],
+                        idempotency_key=f"slippage-close-{strategy}-{entry_time}")
+                except Exception as e:
+                    cs, cack = 0, {"exception": str(e)}
+                if cs in (200, 202):
+                    log({"action": "slippage_close", "strategy": strategy,
+                         "position_id": open_record["position_id"],
+                         "entry_time": entry_time, "paper_entry": entry,
+                         "fill_price": fill, "slippage": slippage,
+                         "slippage_r": slippage_r,
+                         "guard_r": SLIPPAGE_GUARD_R,
+                         "close_status": cs, "ack": cack})
+                    send_telegram(
+                        f"{prefix}⛔ Demo position closed immediately: "
+                        f"fill ${fill:,.2f} slipped ${slippage:+,.2f} "
+                        f"({slippage_r}R) from paper entry "
+                        f"${entry:,.2f}, beyond the {SLIPPAGE_GUARD_R}R "
+                        f"guard. Paper record unchanged.",
+                        chat_id, args.print_only)
+                    tstate["open_position"] = None
+                else:
+                    log({"action": "slippage_close_failed",
+                         "strategy": strategy,
+                         "position_id": open_record["position_id"],
+                         "entry_time": entry_time, "paper_entry": entry,
+                         "fill_price": fill, "slippage": slippage,
+                         "slippage_r": slippage_r,
+                         "close_status": cs, "ack": cack,
+                         "note": "close retried next cycle"})
+                    send_telegram(
+                        f"{prefix}⚠️ Fill slippage {slippage_r}R exceeds "
+                        f"the {SLIPPAGE_GUARD_R}R guard but the demo "
+                        f"close failed ({cs}); retrying next cycle.",
+                        chat_id, args.print_only)
+                    open_record["slippage_guard_close"] = True
+                save_json(state_path, tstate)
+            elif new_pos:
+                # Smaller slippage: re-anchor SL/TP to the fill now
+                # (same reconciliation used for existing positions;
+                # a no-op when fill matched the paper entry).
+                handle_fill_reconciliation(
+                    client, tstate["open_position"], active, True, log,
+                    lambda text: send_telegram(text, chat_id,
+                                               args.print_only))
+                save_json(state_path, tstate)
         else:
             send_telegram(
                 f"{prefix}⚠️ AUTO {side} {lots} lots NOT accepted ({status}): {ack}. No fill.",
