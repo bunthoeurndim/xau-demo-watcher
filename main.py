@@ -18,7 +18,11 @@ xau-morning-digest cron used to send.
 
 Health endpoint: GET /health on $PORT (default 3000) returns JSON
 {status, last_run, last_successful_run, last_bar, pending, active,
-state_version, state_updated_at, digest_date, mode}. The VM fallback
+strategies, state_version, state_updated_at, digest_date, mode,
+version, error, runs, chart_key_present, chart_snapshots_today,
+chart_snapshots_cap, chart_last_snapshot_at}. The chart fields show
+snapshot utilization only (key presence, never the key value). The
+VM fallback
 watchdog (watchdog.py) polls this endpoint: if there is no successful
 run in >30 min during prime hours, the phone is stale and the VM
 takes over (see README, "Fallback"). The health payload contains no
@@ -72,7 +76,7 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.1.5-homedroid"
+VERSION = "1.1.6-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
@@ -81,7 +85,11 @@ STATUS = {"status": "starting", "last_run": None,
           "state_version": None, "state_updated_at": None,
           "digest_date": None,
           "mode": "live", "version": VERSION,
-          "error": None, "runs": 0}
+          "error": None, "runs": 0,
+          "chart_key_present": False,
+          "chart_snapshots_today": 0,
+          "chart_snapshots_cap": watcher.CHART_DAILY_CAP,
+          "chart_last_snapshot_at": None}
 
 
 def log(msg):
@@ -90,6 +98,17 @@ def log(msg):
 
 
 def read_state_for_health():
+    # Chart-snapshot visibility first, in its own fail-open path:
+    # a missing/corrupt demo_state must not hide it, and a chart
+    # read failure must never break /health (watchdog polls it).
+    try:
+        STATUS.update(watcher.chart_health())
+    except Exception:
+        STATUS.update({"chart_key_present": False,
+                       "chart_snapshots_today": 0,
+                       "chart_snapshots_cap":
+                           watcher.CHART_DAILY_CAP,
+                       "chart_last_snapshot_at": None})
     p = data_dir() / "demo_state.json"
     try:
         with open(p) as f:

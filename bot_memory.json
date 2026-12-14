@@ -58,11 +58,12 @@
     },
     "chart_snapshots": {
       "approved": "2026-12-14 (Master B: wire chart-img with Telegram on the phone bot to save tokens)",
-      "rule": "After a setup (BREAKOUT) or entry text alert is actually sent (stale-suppressed alerts get none), the phone watcher fetches a 15m OANDA:XAUUSD chart PNG from chart-img and sends it as a Telegram photo with strategy-tagged caption (side, waiting/entry price, candle time). Visual context only -- OANDA feed, not Exness; never a signal input. Phone-side so no VM agent wake-up is spent. Fail-open: missing key, daily cap, fetch/send failure never affect alerts or trading. Key from env CHART_IMG_API_KEY or $DATA_DIR/.chart_img_key (deployment env frozen at creation, file is the expected route; Master B supplies it). Phone cap 20/day of free plan 50 (counter $DATA_DIR/chart_snapshots.json), leaving headroom for on-demand VM charts. Live from watcher v1.1.5 once the key file is in place."
+      "rule": "After a setup (BREAKOUT) or entry text alert is actually sent (stale-suppressed alerts get none), the phone watcher fetches a 15m OANDA:XAUUSD chart PNG from chart-img and sends it as a Telegram photo with strategy-tagged caption (side, waiting/entry price, candle time). Visual context only -- OANDA feed, not Exness; never a signal input. Phone-side so no VM agent wake-up is spent. Fail-open: missing key, daily cap, fetch/send failure never affect alerts or trading. Key from env CHART_IMG_API_KEY or $DATA_DIR/.chart_img_key (deployment env frozen at creation, file is the expected route; Master B supplies it). Phone cap 20/day of free plan 50 (counter $DATA_DIR/chart_snapshots.json), leaving headroom for on-demand VM charts. Live from watcher v1.1.5 once the key file is in place. Health visibility from watcher v1.1.6 (Master B approved 2026-12-14): /health reports chart_key_present (bool, never the key), chart_snapshots_today, chart_snapshots_cap (20), chart_last_snapshot_at (last successful fetch, persisted in the counter file). Fail-open: corrupt/missing counter or key reads degrade to false/0/null and never break health.",
+      "health_visibility_since": "2026-12-14 (watcher v1.1.6)"
     }
   },
   "updated": "2026-12-14",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "watch_notes": [
     "Watch for weak retests that reverse immediately — both live stop-outs (Dec 9, Dec 10) were retests that touched the level then reversed.",
     "Record whether the retest bar touches an unmitigated FVG or order block — that is the context that may predict the outcome.",

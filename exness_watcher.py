@@ -607,30 +607,90 @@ def chart_key():
     return key or None
 
 
+def chart_key_present():
+    """True when a non-empty chart-img key is configured (env or
+    $DATA_DIR/.chart_img_key). Health visibility only: the key
+    value is never returned, logged, or included in the payload."""
+    try:
+        if os.environ.get("CHART_IMG_API_KEY", "").strip():
+            return True
+    except Exception:
+        pass
+    try:
+        return bool((data_dir() / ".chart_img_key")
+                    .read_text().strip())
+    except Exception:
+        return False
+
+
 def _chart_counter_path():
     return data_dir() / "chart_snapshots.json"
+
+
+def _chart_counter_load():
+    """Persisted snapshot counter dict; missing/corrupt/non-dict
+    fails open to {}."""
+    try:
+        d = json.loads(_chart_counter_path().read_text())
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
 
 
 def _chart_count_today(today):
     """Snapshots fetched on `today` (YYYY-MM-DD, Phnom Penh).
     Corrupt/missing/stale counter fails open to 0."""
-    try:
-        d = json.loads(_chart_counter_path().read_text())
-        if d.get("date") == today:
+    d = _chart_counter_load()
+    if d.get("date") == today:
+        try:
             return max(int(d.get("count", 0)), 0)
-    except Exception:
-        pass
+        except Exception:
+            return 0
     return 0
 
 
-def _chart_count_save(today, count):
+def _chart_count_save(today, count, last_snapshot_at=None):
     try:
         p = _chart_counter_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"date": today, "count": count}))
+        p.write_text(json.dumps(
+            {"date": today, "count": count,
+             "last_snapshot_at": last_snapshot_at}))
     except OSError as e:
         print(f"chart counter save failed (non-fatal): {e}",
               file=sys.stderr)
+
+
+def chart_health(now=None):
+    """Chart-snapshot visibility for /health. Cheap and fail-open:
+    key presence (never the value), today's count vs the phone
+    cap, and the last successful fetch time. Any read failure
+    degrades to false/0/null; health itself never breaks."""
+    out = {"chart_key_present": False,
+           "chart_snapshots_today": 0,
+           "chart_snapshots_cap": CHART_DAILY_CAP,
+           "chart_last_snapshot_at": None}
+    try:
+        out["chart_key_present"] = chart_key_present()
+    except Exception:
+        pass
+    try:
+        if now is None:
+            now = datetime.now(tz=PP)
+        today = now.astimezone(PP).strftime("%Y-%m-%d")
+        d = _chart_counter_load()
+        if d.get("date") == today:
+            try:
+                out["chart_snapshots_today"] = max(
+                    int(d.get("count", 0)), 0)
+            except Exception:
+                out["chart_snapshots_today"] = 0
+        last = d.get("last_snapshot_at")
+        if isinstance(last, str) and last.strip():
+            out["chart_last_snapshot_at"] = last
+    except Exception:
+        pass
+    return out
 
 
 def fetch_chart_png(key, timeout=15):
@@ -689,8 +749,12 @@ def maybe_chart_snapshot(strat, kind, side, summary, bar_time,
                   file=sys.stderr)
             return False
         # Count only successful fetches (free-plan quota is spent
-        # whether or not the Telegram send then succeeds).
-        _chart_count_save(today, count + 1)
+        # whether or not the Telegram send then succeeds), and
+        # stamp the fetch time for /health visibility.
+        _chart_count_save(
+            today, count + 1,
+            last_snapshot_at=now.astimezone(PP).isoformat(
+                timespec="seconds"))
         caption = (f"{strat['prefix']}📸 {kind} {side} · {summary} · "
                    f"candle {bar_time:%H:%M} · OANDA:XAUUSD 15m")
         ok = send_telegram_photo(png, caption, chat_id=chat_id,

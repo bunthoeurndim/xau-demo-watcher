@@ -55,6 +55,13 @@ the file is the expected route — put the key alone in that file).
 Phone cap 20/day of the free plan's 50 (counter
 `$DATA_DIR/chart_snapshots.json`), leaving headroom for on-demand
 charts. The key file is never synced (sync is allow-list only).
+Utilization is visible on `/health` (watcher v1.1.6):
+`chart_key_present` (bool — never the key value),
+`chart_snapshots_today`, `chart_snapshots_cap` (20), and
+`chart_last_snapshot_at` (last successful fetch, persisted in the
+counter file alongside `{date, count}`). Health computation is
+fail-open: a corrupt/missing counter or unreadable key file
+degrades to `false`/`0`/`null` and never breaks `/health`.
 
 ## Files
 
@@ -150,7 +157,11 @@ VM-fallback.
 `/health` reports `last_run`, `last_successful_run`, `last_bar`,
 `pending` / `active` (booleans), plus `state_version` (sha256 of
 `demo_state.json`) and `state_updated_at` (state-file mtime). An
-external check can tell it is stale from those fields alone.
+external check can tell it is stale from those fields alone. It
+also reports chart-snapshot utilization (`chart_key_present`,
+`chart_snapshots_today`, `chart_snapshots_cap`,
+`chart_last_snapshot_at`) — counts and timestamps only, never the
+key.
 
 **How the fallback is triggered without burning tokens.**
 The current VM cron is a Muse agent run every 15 minutes (96 runs a

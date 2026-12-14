@@ -384,7 +384,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.4")
+        self.assertEqual(m.get("version"), "1.1.5")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -497,7 +497,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.4", text)
+        self.assertIn("brain v1.1.5", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -2215,7 +2215,9 @@ class TestChartSnapshots(unittest.TestCase):
         self.assertIn(self.PNG, self.photos[0].data)
         counter = json.loads(
             (Path(self.tmp.name) / "chart_snapshots.json").read_text())
-        self.assertEqual(counter, {"date": "2026-12-14", "count": 2})
+        self.assertEqual(counter, {
+            "date": "2026-12-14", "count": 2,
+            "last_snapshot_at": "2026-12-14T18:30:00+07:00"})
 
     def test_progress_and_no_trade_send_no_snapshot(self):
         # Breakout, then price stays away: progress note at candle
@@ -2279,8 +2281,9 @@ class TestChartSnapshots(unittest.TestCase):
             {"date": "2026-12-13", "count": w.CHART_DAILY_CAP}))
         self._run(self.WALK, "2026-12-14T18:30:00+07:00")
         self.assertEqual(len(self.fetches), 2)
-        self.assertEqual(json.loads(counter.read_text()),
-                         {"date": "2026-12-14", "count": 2})
+        self.assertEqual(json.loads(counter.read_text()), {
+            "date": "2026-12-14", "count": 2,
+            "last_snapshot_at": "2026-12-14T18:30:00+07:00"})
         # Corrupt counter fails open.
         counter.write_text("{not json")
         self.assertEqual(w._chart_count_today("2026-12-14"), 0)
@@ -2301,6 +2304,100 @@ class TestChartSnapshots(unittest.TestCase):
         # Failed fetches do not consume the counter.
         self.assertFalse(
             (Path(self.tmp.name) / "chart_snapshots.json").exists())
+
+    def test_chart_health_env_key_today_counter(self):
+        counter = Path(self.tmp.name) / "chart_snapshots.json"
+        counter.write_text(json.dumps({
+            "date": "2026-12-14", "count": 3,
+            "last_snapshot_at": "2026-12-14T18:15:00+07:00"}))
+        now = w.parse_dt("2026-12-14T21:00:00+07:00")
+        health = w.chart_health(now)
+        self.assertEqual(health, {
+            "chart_key_present": True,
+            "chart_snapshots_today": 3,
+            "chart_snapshots_cap": 20,
+            "chart_last_snapshot_at": "2026-12-14T18:15:00+07:00"})
+        self.assertNotIn(self.KEY, json.dumps(health))
+        # Daemon /health payload carries the fields, key absent,
+        # even with no demo_state.json present (fail-open path).
+        saved = dict(daemon.STATUS)
+        try:
+            daemon.read_state_for_health()
+            payload = json.dumps(daemon.STATUS)
+            self.assertTrue(daemon.STATUS["chart_key_present"])
+            self.assertEqual(daemon.STATUS["chart_snapshots_cap"], 20)
+            self.assertNotIn(self.KEY, payload)
+            # Existing watchdog fields untouched.
+            for field in ("status", "last_run", "last_bar",
+                          "pending", "active", "strategies",
+                          "state_version", "mode", "version",
+                          "error", "runs"):
+                self.assertIn(field, daemon.STATUS)
+        finally:
+            daemon.STATUS.clear()
+            daemon.STATUS.update(saved)
+
+    def test_chart_health_file_key_and_stale_counter(self):
+        os.environ.pop("CHART_IMG_API_KEY", None)
+        now = w.parse_dt("2026-12-14T21:00:00+07:00")
+        # Absent key + no counter: all defaults.
+        self.assertEqual(w.chart_health(now), {
+            "chart_key_present": False,
+            "chart_snapshots_today": 0,
+            "chart_snapshots_cap": 20,
+            "chart_last_snapshot_at": None})
+        # Key file present; yesterday's counter: today resets to
+        # 0 but the last-snapshot time still surfaces.
+        (Path(self.tmp.name) / ".chart_img_key").write_text(
+            self.KEY + "\n")
+        (Path(self.tmp.name) / "chart_snapshots.json").write_text(
+            json.dumps({
+                "date": "2026-12-13", "count": w.CHART_DAILY_CAP,
+                "last_snapshot_at": "2026-12-13T19:00:00+07:00"}))
+        health = w.chart_health(now)
+        self.assertTrue(health["chart_key_present"])
+        self.assertEqual(health["chart_snapshots_today"], 0)
+        self.assertEqual(health["chart_last_snapshot_at"],
+                         "2026-12-13T19:00:00+07:00")
+        self.assertNotIn(self.KEY, json.dumps(health))
+        # Whitespace-only key file counts as absent.
+        (Path(self.tmp.name) / ".chart_img_key").write_text(" \n")
+        self.assertFalse(w.chart_health(now)["chart_key_present"])
+
+    def test_chart_health_corrupt_counter_fail_open(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        counter = Path(self.tmp.name) / "chart_snapshots.json"
+        now = w.parse_dt("2026-12-14T21:00:00+07:00")
+        for bad in ("{not json", "[1, 2]",
+                    json.dumps({"date": "2026-12-14",
+                                "count": "many",
+                                "last_snapshot_at": 123})):
+            counter.write_text(bad)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                health = w.chart_health(now)
+            self.assertTrue(health["chart_key_present"])  # env key
+            self.assertEqual(health["chart_snapshots_today"], 0)
+            self.assertEqual(health["chart_snapshots_cap"], 20)
+            self.assertIsNone(health["chart_last_snapshot_at"])
+            self.assertNotIn(self.KEY,
+                             out.getvalue() + err.getvalue()
+                             + json.dumps(health))
+        # Backward compatible: pre-v1.1.6 {date, count} counter.
+        counter.write_text(json.dumps(
+            {"date": "2026-12-14", "count": 5}))
+        health = w.chart_health(now)
+        self.assertEqual(health["chart_snapshots_today"], 5)
+        self.assertIsNone(health["chart_last_snapshot_at"])
+
+    def test_last_snapshot_at_persisted_and_surfaced(self):
+        self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        health = w.chart_health(
+            w.parse_dt("2026-12-14T21:00:00+07:00"))
+        self.assertEqual(health["chart_snapshots_today"], 2)
+        self.assertEqual(health["chart_last_snapshot_at"],
+                         "2026-12-14T18:30:00+07:00")
 
     def test_sync_never_includes_chart_key(self):
         (Path(self.tmp.name) / ".chart_img_key").write_text(self.KEY)
