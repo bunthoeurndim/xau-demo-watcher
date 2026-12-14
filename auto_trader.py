@@ -26,12 +26,16 @@ Sizing: lots = floor(risk_usd / stop_dist / 100, 2), clamped to the
 
 Exits mirror the paper trade: SL/TP close server-side; on a paper
 timeout exit the trader closes the demo position via the API (live) or
-logs what it would close (dry-run). Same for an Asia breakeven_lock
-exit (2026-12-14 experiment): the client has no verified position
-SL-modify endpoint, so the demo position keeps its original SL/TP
-while armed and is closed via the API when the paper lock exit
-fires (existing reconciliation: paper owner gone + demo position
-still open -> close; already-closed server-side is a no-op).
+logs what it would close (dry-run). Asia breakeven+lock (2026-12-14
+experiment): when the paper trade arms the lock, the trader moves the
+demo stop to the lock price server-side by PATCH-ing the attached
+"sltp" order (verified on demo 2026-12-14; both SL+TP sent, TP
+preserved), verifies via snapshot, and logs be_stop_moved /
+be_stop_move_failed. On any failure the fallback stays: the demo
+position keeps its stop and is closed via the API when the paper
+breakeven_lock exit fires (existing reconciliation: paper owner gone
++ demo position still open -> close; already-closed server-side is a
+no-op). Prime positions are never modified.
 
 Usage:
   auto_trader.py [--config config_demo.json]
@@ -52,7 +56,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "risk_gate"))
-from exness_client import ExnessClient, data_dir, load_credentials  # noqa: E402
+from exness_client import (  # noqa: E402
+    ExnessClient, data_dir, find_sltp_order, load_credentials)
 from check import check as gate_check  # noqa: E402
 from telegram import send_telegram as _tg_send  # noqa: E402
 
@@ -177,6 +182,85 @@ def paper_actives(paper):
         return out
     return {"prime": paper.get("active") if isinstance(paper, dict) else None,
             "asia": None}
+
+
+def handle_be_stop_move(client, open_pos, owner_active, live, log, notify):
+    """Asia breakeven+lock: move the demo stop to the lock price.
+
+    Fires when the Asia paper trade that owns the demo position has
+    armed the lock (be_armed/be_stop in watcher state -- restart-safe
+    and equivalent to the be_armed event) and the stop has not yet
+    been moved to that price. Prime positions are never modified.
+    Live: PATCH the attached sltp order (TP preserved from snapshot),
+    then verify the new stop in a fresh snapshot. Any failure keeps
+    the existing fallback (API close on the paper breakeven_lock
+    exit) and is retried next cycle with the same deterministic
+    idempotency key; the failure Telegram note is sent once per
+    position. Dry-run logs would_modify_stop, no API write.
+    Returns True when open_pos flags changed (caller saves state)."""
+    if not open_pos or not owner_active:
+        return False
+    if str(open_pos.get("strategy", "prime")) != "asia":
+        return False  # Prime is never modified
+    if not owner_active.get("be_armed") or owner_active.get("be_stop") is None:
+        return False
+    lock = float(owner_active["be_stop"])
+    moved_to = open_pos.get("be_stop_moved_to")
+    if moved_to is not None and abs(float(moved_to) - lock) <= 0.001:
+        return False  # already moved (idempotent across cycles/restarts)
+    prefix = STRATEGY_PREFIX["asia"]
+    entry_time = open_pos.get("entry_time")
+    if not live:
+        log({"action": "would_modify_stop", "strategy": "asia",
+             "position_id": open_pos.get("position_id"),
+             "entry_time": entry_time, "be_stop": lock,
+             "note": "dry-run: no real position exists"})
+        notify(f"{prefix}🤖 DRY-RUN would move demo stop to ${lock:,.2f} "
+               f"(breakeven+lock). No real position exists.")
+        open_pos["be_stop_moved_to"] = lock
+        return True
+    try:
+        res = client.modify_stop_loss(
+            open_pos["position_id"], lock, take_profit_price=None,
+            idempotency_key=f"be-lock-{entry_time}")
+    except Exception as e:  # transport/discovery fault: fallback stays
+        res = {"ok": False, "error": f"exception: {e}"}
+    verified = False
+    if res.get("ok"):
+        # Server-side truth, not just the 202 ACK.
+        try:
+            status, snap = client.get_snapshot()
+            sltp = find_sltp_order(snap, open_pos["position_id"]) \
+                if status == 200 else None
+            verified = bool(
+                sltp and abs(float(sltp["stop_loss_price"]) - lock) <= 0.001)
+        except Exception:
+            verified = False
+    if res.get("ok") and verified:
+        log({"action": "be_stop_moved", "strategy": "asia",
+             "position_id": open_pos.get("position_id"),
+             "entry_time": entry_time, "be_stop": lock,
+             "old_stop": res.get("old_stop"),
+             "take_profit_price": res.get("take_profit_price"),
+             "already": bool(res.get("already")),
+             "order_id": res.get("order_id")})
+        notify(f"{prefix}🔒 Demo stop moved to ${lock:,.2f} "
+               f"(breakeven+lock). Target unchanged.")
+        open_pos["be_stop_moved_to"] = lock
+        return True
+    reason = res.get("error") or "verify_mismatch"
+    log({"action": "be_stop_move_failed", "strategy": "asia",
+         "position_id": open_pos.get("position_id"),
+         "entry_time": entry_time, "be_stop": lock, "reason": reason,
+         "status": res.get("status"), "ack": res.get("ack"),
+         "note": "fallback: API close on paper breakeven_lock exit"})
+    if not open_pos.get("be_stop_move_notified"):
+        notify(f"{prefix}⚠️ Could not move demo stop to ${lock:,.2f} "
+               f"({reason}). Paper lock still applies; demo position "
+               f"will be closed by API if the lock exit fires.")
+        open_pos["be_stop_move_notified"] = True
+        return True
+    return False
 
 
 def default_creds_path():
@@ -326,6 +410,13 @@ def main(argv=None):
                     f"No real position exists.", chat_id, args.print_only)
         tstate["open_position"] = None
         save_json(state_path, tstate)
+
+    # --- Asia breakeven+lock: move demo stop to the lock price. ---
+    if open_pos and owner_still_open:
+        if handle_be_stop_move(
+                client, open_pos, actives.get(owner), live, log,
+                lambda text: send_telegram(text, chat_id, args.print_only)):
+            save_json(state_path, tstate)
 
     # --- entries: a new paper trade appeared. ---
     # Seen-entries are keyed by (strategy, entry_time); a pre-Asia

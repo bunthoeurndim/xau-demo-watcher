@@ -20,6 +20,11 @@ Verified endpoints (exness-api.com OpenAPI):
   GET  /v1/trading/accounts/{id}/snapshot
   POST /v1/trading/accounts/{id}/positions   (open; SL/TP accepted at open)
   DELETE /v1/trading/accounts/{id}/positions/{position_id}  (close)
+  PATCH /v1/trading/accounts/{id}/orders/{order_id}  (modify order;
+        SL/TP live in one attached "sltp" order object, so patching
+        that order moves the stop server-side -- verified live on
+        demo 2026-12-14; body must carry BOTH stop_loss_price and
+        take_profit_price as 3dp strings)
   GET  /v1/trading/accounts/{id}/operations/{operation_id}
 Mutating calls return a 202 ACK first; the final result comes via Server
 Events or the operation-status read. Idempotency-Key is required
@@ -111,6 +116,29 @@ def load_credentials(path=None):
     if len(creds["private_key"]) != 128:
         raise ValueError("private_key should be 128 hex characters")
     return creds
+
+
+def find_sltp_order(snapshot, position_id):
+    """The attached SL/TP order object for a position, or None.
+
+    Verified shape (demo, 2026-12-14): one order with
+    order_type "sltp", position_id, stop_loss_price,
+    take_profit_price, state "placed". The snapshot's orders list
+    key is not relied on blindly: if "orders" is absent, scan the
+    snapshot's list values for order-like dicts."""
+    if not isinstance(snapshot, dict):
+        return None
+    lists = []
+    if isinstance(snapshot.get("orders"), list):
+        lists.append(snapshot["orders"])
+    lists.extend(v for v in snapshot.values() if isinstance(v, list))
+    for lst in lists:
+        for o in lst:
+            if (isinstance(o, dict)
+                    and o.get("order_type") == "sltp"
+                    and str(o.get("position_id")) == str(position_id)):
+                return o
+    return None
 
 
 class ExnessClient:
@@ -296,6 +324,67 @@ class ExnessClient:
                 f"/positions/{position_id}")
         return self._request_ap("DELETE", path,
                                 idempotency_key=idempotency_key)
+
+    def modify_stop_loss(self, position_id, new_stop_loss_price,
+                         take_profit_price=None, idempotency_key=None):
+        """Move an open position's stop loss server-side.
+
+        There is no PATCH-position endpoint; SL/TP live in one
+        attached "sltp" order object and PATCH-ing that order moves
+        the stop (verified live on demo 2026-12-14). The body must
+        carry BOTH prices as 3dp strings (stop-only body untested):
+        when take_profit_price is None the TP already on the sltp
+        order is preserved exactly.
+
+        Returns a dict: {ok, order_id, old_stop, new_stop,
+        take_profit_price, already, status, ack, error}. "already"
+        means the stop was already at the requested price and no
+        PATCH was sent (idempotent). No blind retry: a failed PATCH
+        returns ok=False and the caller decides (a deterministic
+        idempotency key makes a later caller retry safe)."""
+        result = {"ok": False, "order_id": None, "old_stop": None,
+                  "new_stop": float(new_stop_loss_price),
+                  "take_profit_price": None, "already": False,
+                  "status": None, "ack": None, "error": None}
+        status, snap = self.get_snapshot()
+        if status != 200:
+            result["error"] = f"snapshot_failed_{status}"
+            result["status"] = status
+            result["ack"] = snap
+            return result
+        sltp = find_sltp_order(snap, position_id)
+        if sltp is None:
+            result["error"] = "sltp_order_not_found"
+            return result
+        result["order_id"] = sltp.get("order_id")
+        try:
+            result["old_stop"] = float(sltp["stop_loss_price"])
+            tp = (float(take_profit_price) if take_profit_price is not None
+                  else float(sltp["take_profit_price"]))
+        except (KeyError, TypeError, ValueError):
+            result["error"] = "sltp_prices_unparseable"
+            return result
+        result["take_profit_price"] = tp
+        if abs(result["old_stop"] - result["new_stop"]) <= 0.001:
+            result["ok"] = True
+            result["already"] = True
+            return result
+        if idempotency_key is None:
+            idempotency_key = f"modify-stop-{position_id}-{int(time.time() * 1000)}"
+        idempotency_key = sanitize_key(idempotency_key)
+        body = {"stop_loss_price": f"{result['new_stop']:.3f}",
+                "take_profit_price": f"{tp:.3f}"}
+        path = (f"/v1/trading/accounts/{self.account_id}"
+                f"/orders/{result['order_id']}")
+        status, ack = self._request_ap("PATCH", path, body=body,
+                                       idempotency_key=idempotency_key)
+        result["status"] = status
+        result["ack"] = ack
+        if status in (200, 202):
+            result["ok"] = True
+        else:
+            result["error"] = f"patch_failed_{status}"
+        return result
 
 
 if __name__ == "__main__":

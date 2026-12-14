@@ -384,7 +384,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.2")
+        self.assertEqual(m.get("version"), "1.1.3")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -497,7 +497,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.2", text)
+        self.assertIn("brain v1.1.3", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -1917,6 +1917,176 @@ class TestAsiaBreakevenLock(unittest.TestCase):
         p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
         ex = at.latest_exit_for(p, "2026-12-15 10:00:00+07:00", "asia")
         self.assertEqual(ex["outcome"], "breakeven_lock")
+
+
+class TestStopMovement(unittest.TestCase):
+    """Real Exness stop movement for the Asia breakeven+lock
+    (2026-12-14): PATCH the attached sltp order, TP preserved,
+    verified via snapshot, API-close fallback kept. Fake clients
+    only -- no network, no orders."""
+
+    def _client(self, snapshot):
+        import exness_client as ec
+        c = ec.ExnessClient(creds={
+            "api_key": "test", "private_key": "00" * 64,
+            "account_id": "30000281018",
+            "gateway": "https://api.exness.com"})
+        c.get_snapshot = lambda: (200, snapshot)
+        calls = []
+        c._request_ap = lambda method, path, body=None, \
+            idempotency_key="": (calls.append(
+                (method, path, body, idempotency_key)) or (202, {"ok": 1}))
+        return c, calls
+
+    def _snap(self, stop="3697.680", tp="3668.910"):
+        return {"positions": [{"position_id": 27731687}],
+                "orders": [{"order_type": "sltp", "order_id": 56392172,
+                            "position_id": 27731687, "price": "0",
+                            "stop_loss_price": stop,
+                            "take_profit_price": tp,
+                            "state": "placed", "volume": "0.12"}]}
+
+    def test_modify_patches_sltp_both_fields_tp_preserved(self):
+        c, calls = self._client(self._snap())
+        res = c.modify_stop_loss(27731687, 3687.82,
+                                 idempotency_key="be-lock-test")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["old_stop"], 3697.68)
+        self.assertEqual(len(calls), 1)
+        method, path, body, key = calls[0]
+        self.assertEqual(method, "PATCH")
+        self.assertEqual(
+            path, "/v1/trading/accounts/30000281018/orders/56392172")
+        self.assertEqual(body, {"stop_loss_price": "3687.820",
+                                "take_profit_price": "3668.910"})
+        self.assertEqual(key, "be-lock-test")
+
+    def test_modify_missing_sltp_no_patch(self):
+        c, calls = self._client({"positions": [], "orders": []})
+        res = c.modify_stop_loss(999, 3687.82)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "sltp_order_not_found")
+        self.assertEqual(calls, [])
+
+    def test_modify_already_at_lock_skips_patch(self):
+        c, calls = self._client(self._snap(stop="3687.820"))
+        res = c.modify_stop_loss("27731687", 3687.82)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["already"])
+        self.assertEqual(calls, [])
+
+    # --- trader side ---
+    def _fake_trader_client(self, modify_result, snap_stop="3687.820"):
+        class Fake:
+            def __init__(self):
+                self.modify_calls = []
+            def modify_stop_loss(self, position_id, new_stop,
+                                 take_profit_price=None,
+                                 idempotency_key=None):
+                self.modify_calls.append(
+                    (position_id, new_stop, take_profit_price,
+                     idempotency_key))
+                return modify_result
+            def get_snapshot(self):
+                return 200, {"orders": [{
+                    "order_type": "sltp", "order_id": 1,
+                    "position_id": "42", "stop_loss_price": snap_stop,
+                    "take_profit_price": "3668.910"}]}
+        return Fake()
+
+    def _armed(self):
+        open_pos = {"position_id": "42", "strategy": "asia",
+                    "entry_time": "2026-12-15 10:00:00+07:00",
+                    "side": "SHORT"}
+        active = {"entry_time": open_pos["entry_time"],
+                  "be_armed": True, "be_stop": 3687.82}
+        return open_pos, active
+
+    def test_trader_moves_stop_and_verifies(self):
+        import auto_trader as at
+        open_pos, active = self._armed()
+        fake = self._fake_trader_client(
+            {"ok": True, "old_stop": 3697.68,
+             "take_profit_price": 3668.91, "already": False,
+             "order_id": 1})
+        logs, notes = [], []
+        changed = at.handle_be_stop_move(
+            fake, open_pos, active, True, logs.append, notes.append)
+        self.assertTrue(changed)
+        self.assertEqual(len(fake.modify_calls), 1)
+        pos, lock, tp, key = fake.modify_calls[0]
+        self.assertEqual((pos, lock), ("42", 3687.82))
+        self.assertIsNone(tp)  # TP preserved from snapshot by client
+        self.assertIn("be-lock-", key)
+        self.assertEqual(logs[0]["action"], "be_stop_moved")
+        self.assertIn("Demo stop moved", notes[0])
+        self.assertEqual(open_pos["be_stop_moved_to"], 3687.82)
+        # Second cycle: idempotent, no repeat modify/log.
+        changed = at.handle_be_stop_move(
+            fake, open_pos, active, True, logs.append, notes.append)
+        self.assertFalse(changed)
+        self.assertEqual(len(fake.modify_calls), 1)
+
+    def test_trader_modify_failure_keeps_fallback(self):
+        import auto_trader as at
+        open_pos, active = self._armed()
+        fake = self._fake_trader_client(
+            {"ok": False, "error": "patch_failed_400", "status": 400,
+             "ack": {}})
+        logs, notes = [], []
+        at.handle_be_stop_move(fake, open_pos, active, True,
+                               logs.append, notes.append)
+        self.assertEqual(logs[0]["action"], "be_stop_move_failed")
+        self.assertIn("fallback", logs[0]["note"])
+        self.assertNotIn("be_stop_moved_to", open_pos)
+        self.assertEqual(len(notes), 1)
+        # Retry next cycle logs again but does not re-notify.
+        at.handle_be_stop_move(fake, open_pos, active, True,
+                               logs.append, notes.append)
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(len(fake.modify_calls), 2)
+
+    def test_trader_verify_mismatch_is_failure(self):
+        import auto_trader as at
+        open_pos, active = self._armed()
+        fake = self._fake_trader_client(
+            {"ok": True, "old_stop": 3697.68,
+             "take_profit_price": 3668.91, "already": False,
+             "order_id": 1}, snap_stop="3697.680")
+        logs, notes = [], []
+        at.handle_be_stop_move(fake, open_pos, active, True,
+                               logs.append, notes.append)
+        self.assertEqual(logs[0]["action"], "be_stop_move_failed")
+        self.assertEqual(logs[0]["reason"], "verify_mismatch")
+        self.assertNotIn("be_stop_moved_to", open_pos)
+
+    def test_trader_dry_run_no_write(self):
+        import auto_trader as at
+        open_pos, active = self._armed()
+        fake = self._fake_trader_client({"ok": True})
+        logs, notes = [], []
+        changed = at.handle_be_stop_move(
+            fake, open_pos, active, False, logs.append, notes.append)
+        self.assertTrue(changed)
+        self.assertEqual(fake.modify_calls, [])
+        self.assertEqual(logs[0]["action"], "would_modify_stop")
+
+    def test_trader_prime_and_unarmed_never_modify(self):
+        import auto_trader as at
+        fake = self._fake_trader_client({"ok": True})
+        logs, notes = [], []
+        open_pos, active = self._armed()
+        open_pos["strategy"] = "prime"
+        self.assertFalse(at.handle_be_stop_move(
+            fake, open_pos, active, True, logs.append, notes.append))
+        open_pos, active = self._armed()
+        active["be_armed"] = False
+        active["be_stop"] = None
+        self.assertFalse(at.handle_be_stop_move(
+            fake, open_pos, active, True, logs.append, notes.append))
+        self.assertEqual(fake.modify_calls, [])
+        self.assertEqual(logs, [])
 
 
 if __name__ == "__main__":

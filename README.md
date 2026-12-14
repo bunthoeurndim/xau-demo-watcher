@@ -35,9 +35,11 @@ After a `breakeven_lock` exit the trade is shadow-tracked under the
 old fixed exit (`shadow_exit` event, never counted as a trade) so
 the review — after 20 Asia closed trades or 2027-01-11 — compares
 Asia net R vs shadow net R on identical entries; keep only if
-ahead, else revert. The demo position keeps its original SL/TP
-while armed (no verified SL-modify endpoint); the trader closes it
-via API on the paper `breakeven_lock` exit.
+ahead, else revert. When the lock arms, the trader moves the demo
+stop to the lock price server-side (PATCH the attached `sltp` order,
+both SL+TP sent with TP preserved — verified live on demo
+2026-12-14, watcher v1.1.4) and verifies via snapshot; on failure it
+falls back to closing via API on the paper `breakeven_lock` exit.
 
 ## Files
 
