@@ -41,15 +41,30 @@ both SL+TP sent with TP preserved — verified live on demo
 2026-12-14, watcher v1.1.4) and verifies via snapshot; on failure it
 falls back to closing via API on the paper `breakeven_lock` exit.
 
-**Chart snapshots** (approved 2026-12-14, watcher v1.1.5): after a
-setup (BREAKOUT) or entry alert is actually sent — stale-suppressed
+**Chart snapshots** (approved 2026-12-14, watcher v1.1.5; event
+drawings v1.1.7): after a setup, progress (candle 6), entry,
+breakeven-lock or exit alert is actually sent — stale-suppressed
 alerts get none — the phone fetches a 15m `OANDA:XAUUSD` chart PNG
-from chart-img and sends it as a Telegram photo with a
-strategy-tagged caption (side, waiting/entry price, candle time).
-Visual context only (OANDA feed, not Exness; never a signal input),
-phone-side so no VM agent wake-up is spent. Fail-open: no key, cap
-reached, or fetch/send failure never affects the text alert or
-trading. Key: env `CHART_IMG_API_KEY`, else file
+from chart-img and sends it as a Telegram photo with the event
+drawn on it and a strategy-tagged caption. **No volume indicator**
+(Master B, 2026-12-14). Drawings: setup = bold blue WAITING line +
+dotted stop/target previews; progress = waiting line; entry =
+Long/Short Position box (real entry/stop/target from the breakout
+candle); Asia BE-lock = original position box + orange LOCK order
+line (the lock is never the position stop — chart-img 422s that);
+exit = original position box + EXIT order line, green/red by R
+sign. Blocked/expired/outside-session stay text-only. Reporting
+charts: the session recap (Asia 16:15–18:00, Prime 00:15–02:00)
+and morning digest (Tue–Sat 08:00) each follow their text with a
+chart of the session's/day's closed+open trades as position boxes,
+max 3 (free-plan studies+drawings limit; recap first 3 with
+"+N more in text", digest most recent 3), plain chart when quiet.
+The recap is marked sent on text success — a photo failure never
+blocks or resends it. Invalid drawing levels fall back to a plain
+chart. Visual context only (OANDA feed, not Exness; never a signal
+input), phone-side so no VM agent wake-up is spent. Fail-open: no
+key, cap reached, or fetch/send failure never affects the text
+alert or trading. Key: env `CHART_IMG_API_KEY`, else file
 `$DATA_DIR/.chart_img_key` (deployment env is frozen at creation, so
 the file is the expected route — put the key alone in that file).
 Phone cap 20/day of the free plan's 50 (counter
@@ -90,7 +105,7 @@ degrades to `false`/`0`/`null` and never breaks `/health`.
 | `PORT` | no | Health endpoint port. Homedroid passes `$PORT` itself; default 3000. |
 | `STATE_SYNC_REPO` / `STATE_SYNC_TOKEN` | no | Data-repo URL + push token for state sync (fallback). Unset = sync writes a local snapshot only, no push. |
 | `HEALTH_URL` | no (watchdog) | Phone `/health` URL for the VM watchdog. |
-| `CHART_IMG_API_KEY` | no | chart-img key for setup/entry chart photos. Unset = read `$DATA_DIR/.chart_img_key`; both absent = snapshots off. Never commit it. |
+| `CHART_IMG_API_KEY` | no | chart-img key for event/recap/digest chart photos. Unset = read `$DATA_DIR/.chart_img_key`; both absent = snapshots off. Never commit it. |
 | `FALLBACK_PORT` | no (watchdog) | Port for a VM fallback run's health server (default 3001). |
 
 No credential or token value is in this repo. `.gitignore` excludes

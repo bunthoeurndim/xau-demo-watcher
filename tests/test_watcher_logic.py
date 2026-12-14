@@ -384,7 +384,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.5")
+        self.assertEqual(m.get("version"), "1.1.6")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -497,7 +497,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.5", text)
+        self.assertIn("brain v1.1.6", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -2170,6 +2170,10 @@ class TestChartSnapshots(unittest.TestCase):
                         w.parse_dt(now_at), "7989720061", False)
         return state
 
+    def _payloads(self):
+        return [json.loads(req.data.decode())
+                for req in self.fetches]
+
     def _captions(self):
         out = []
         for req in self.photos:
@@ -2187,11 +2191,11 @@ class TestChartSnapshots(unittest.TestCase):
         ("2026-12-14T18:45:00+07:00", 3613.5, 3614, 3612, 3613),
     ]
 
-    def test_setup_and_entry_send_snapshot_exit_does_not(self):
+    def test_setup_entry_exit_send_drawn_snapshots(self):
         self._run(self.WALK, "2026-12-14T18:30:00+07:00")
         self.assertEqual(len(self.texts), 3)  # breakout/entry/exit
-        self.assertEqual(len(self.fetches), 2)
-        self.assertEqual(len(self.photos), 2)
+        self.assertEqual(len(self.fetches), 3)
+        self.assertEqual(len(self.photos), 3)
         caps = self._captions()
         self.assertIn("🟢 PRIME · 📸 BREAKOUT LONG", caps[0])
         self.assertIn("waiting $3,601.00", caps[0])
@@ -2200,6 +2204,32 @@ class TestChartSnapshots(unittest.TestCase):
         self.assertIn("📸 ENTRY LONG", caps[1])
         self.assertIn("entry $3,600.50", caps[1])
         self.assertIn("candle 18:15", caps[1])
+        self.assertIn("📸 EXIT LONG", caps[2])
+        self.assertIn("target +2.44R", caps[2])
+        # Drawings per event; NO studies/volume anywhere.
+        payloads = self._payloads()
+        for payload in payloads:
+            self.assertNotIn("studies", payload)
+            self.assertLessEqual(len(payload["drawings"]), 3)
+        setup = payloads[0]["drawings"]
+        self.assertEqual([d["name"] for d in setup],
+                         ["Horizontal Line"] * 3)
+        self.assertEqual(
+            [d["input"]["price"] for d in setup],
+            [3601.0, 3596.0, 3613.5])  # waiting/stop/target preview
+        entry = payloads[1]["drawings"]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual(entry[0]["name"], "Long Position")
+        self.assertEqual(entry[0]["input"], {
+            "startDatetime": "2026-12-14T11:00:00.000Z",
+            "entryPrice": 3600.5, "targetPrice": 3613.0,
+            "stopPrice": 3595.5})
+        exit_d = payloads[2]["drawings"]
+        self.assertEqual([d["name"] for d in exit_d],
+                         ["Long Position", "Order Line"])
+        self.assertEqual(exit_d[1]["input"]["price"], 3613.0)
+        self.assertIn("EXIT target +2.44R",
+                      exit_d[1]["input"]["text"])
         # Fetch payload/headers per chart-img API v2.
         req = self.fetches[0]
         self.assertEqual(req.full_url, w.CHART_IMG_URL)
@@ -2216,10 +2246,10 @@ class TestChartSnapshots(unittest.TestCase):
         counter = json.loads(
             (Path(self.tmp.name) / "chart_snapshots.json").read_text())
         self.assertEqual(counter, {
-            "date": "2026-12-14", "count": 2,
+            "date": "2026-12-14", "count": 3,
             "last_snapshot_at": "2026-12-14T18:30:00+07:00"})
 
-    def test_progress_and_no_trade_send_no_snapshot(self):
+    def test_progress_sends_snapshot(self):
         # Breakout, then price stays away: progress note at candle
         # 6, no entry. Only the breakout snapshot may fire.
         specs = [self.WALK[0], self.WALK[1]]
@@ -2229,13 +2259,19 @@ class TestChartSnapshots(unittest.TestCase):
             specs.append((w.fmt_dt(t).replace(" ", "T"),
                           3630, 3631, 3629, 3630))
         # Two runs, like the phone loop: breakout alert fresh in
-        # run 1 (snapshot fires), progress note fresh in run 2
-        # (candle 6 at 19:30; no snapshot for progress).
+        # run 1, progress note fresh in run 2 (candle 6 at 19:30);
+        # both get a drawn photo.
         state = self._run(specs[:3], "2026-12-14T18:05:00+07:00")
         self._run(specs, "2026-12-14T19:35:00+07:00", state=state)
         self.assertTrue(any("STILL WAITING" in t for t in self.texts))
-        self.assertEqual(len(self.fetches), 1)
-        self.assertEqual(len(self.photos), 1)
+        self.assertEqual(len(self.fetches), 2)
+        self.assertEqual(len(self.photos), 2)
+        self.assertIn("📸 PROGRESS LONG", self._captions()[1])
+        prog = self._payloads()[1]["drawings"]
+        self.assertEqual(len(prog), 1)
+        self.assertEqual(prog[0]["input"]["price"], 3601.0)
+        self.assertEqual(prog[0]["input"]["text"],
+                         "WAITING candle 6 of 12")
 
     def test_stale_suppressed_alert_no_snapshot(self):
         # now 45 min after breakout bar: claim still allowed
@@ -2280,9 +2316,9 @@ class TestChartSnapshots(unittest.TestCase):
         counter.write_text(json.dumps(
             {"date": "2026-12-13", "count": w.CHART_DAILY_CAP}))
         self._run(self.WALK, "2026-12-14T18:30:00+07:00")
-        self.assertEqual(len(self.fetches), 2)
+        self.assertEqual(len(self.fetches), 3)
         self.assertEqual(json.loads(counter.read_text()), {
-            "date": "2026-12-14", "count": 2,
+            "date": "2026-12-14", "count": 3,
             "last_snapshot_at": "2026-12-14T18:30:00+07:00"})
         # Corrupt counter fails open.
         counter.write_text("{not json")
@@ -2395,9 +2431,216 @@ class TestChartSnapshots(unittest.TestCase):
         self._run(self.WALK, "2026-12-14T18:30:00+07:00")
         health = w.chart_health(
             w.parse_dt("2026-12-14T21:00:00+07:00"))
-        self.assertEqual(health["chart_snapshots_today"], 2)
+        self.assertEqual(health["chart_snapshots_today"], 3)
         self.assertEqual(health["chart_last_snapshot_at"],
                          "2026-12-14T18:30:00+07:00")
+
+    def test_drawing_builders_all_events(self):
+        # Setup previews are direction-aware.
+        short = w.setup_drawings(-1, 3692.32, 8.22)
+        self.assertEqual([d["input"]["price"] for d in short],
+                         [3692.32, 3700.54, 3671.77])
+        self.assertIn("SHORT", short[0]["input"]["text"])
+        self.assertEqual(short[0]["override"]["lineWidth"], 3)
+        self.assertEqual(short[1]["override"]["lineStyle"], 1)
+        long = w.setup_drawings(1, 3601.0, 5.0)
+        self.assertEqual([d["input"]["price"] for d in long],
+                         [3601.0, 3596.0, 3613.5])
+        # Entry position, start = breakout candle in UTC.
+        trade = {"dir": -1, "entry": 3689.46, "stop": 3697.68,
+                 "target": 3668.91, "lots": 0.12,
+                 "entry_time": "2026-12-14 15:30:00+07:00",
+                 "signal_time": "2026-12-14 15:15:00+07:00"}
+        entry = w.entry_drawings(trade)
+        self.assertEqual(entry[0]["name"], "Short Position")
+        self.assertEqual(entry[0]["input"]["startDatetime"],
+                         "2026-12-14T08:15:00.000Z")
+        # No signal_time: start falls back to entry - 2h.
+        bare = {k: v for k, v in trade.items()
+                if k != "signal_time"}
+        self.assertEqual(
+            w.entry_drawings(bare)[0]["input"]["startDatetime"],
+            "2026-12-14T06:30:00.000Z")
+        # BE lock: original box + orange order line; lock is NOT
+        # the position stopPrice.
+        be = w.be_drawings(trade, 3687.82, 0.12)
+        self.assertEqual([d["name"] for d in be],
+                         ["Short Position", "Order Line"])
+        self.assertEqual(be[0]["input"]["stopPrice"], 3697.68)
+        self.assertEqual(be[1]["input"], {
+            "text": "LOCK stop +0.2R", "quantity": "0.12 lots",
+            "price": 3687.82})
+        self.assertEqual(
+            be[1]["override"]["quantityBackgroundColor"],
+            "rgba(255,183,77,1)")
+        # Exit colours by R sign; original stop kept for lock exit.
+        win = w.exit_drawings(trade, "breakeven_lock", 3687.82,
+                              0.16, 0.12)
+        self.assertEqual(win[0]["input"]["stopPrice"], 3697.68)
+        self.assertEqual(win[1]["override"]["lineColor"],
+                         "rgb(8,153,129)")
+        loss = w.exit_drawings(trade, "stop", 3697.68, -1.04, 0.12)
+        self.assertEqual(loss[1]["override"]["lineColor"],
+                         "rgb(242,54,69)")
+        self.assertIn("EXIT stop -1.04R",
+                      loss[1]["input"]["text"])
+        # Invalid levels fall back to plain (no drawings).
+        bad = dict(trade, stop=3600.0)  # short stop below entry
+        self.assertEqual(w.entry_drawings(bad), [])
+        self.assertEqual(w.chart_payload(w.entry_drawings(bad)),
+                         w.chart_payload())
+        # Payload: never studies/volume, drawings capped at 3.
+        payload = w.chart_payload(short + long)
+        self.assertNotIn("studies", payload)
+        self.assertNotIn("Volume", json.dumps(payload))
+        self.assertEqual(len(payload["drawings"]), 3)
+
+    def test_blocked_sends_no_snapshot(self):
+        w.usd_bias = lambda: (-1, None)  # shorts only; LONG blocked
+        self._run(self.WALK[:3] + [self.WALK[3]],
+                  "2026-12-14T18:20:00+07:00")
+        self.assertTrue(any("blocked" in t for t in self.texts))
+        self.assertEqual(len(self.fetches), 1)  # breakout only
+        self.assertEqual(len(self.photos), 1)
+
+    def test_be_armed_sends_lock_snapshot(self):
+        state = {"last_bar": "2026-12-15 10:45:00+07:00",
+                 "strategies": {
+                     "prime": {"pending": None, "active": None},
+                     "asia": {"pending": None, "active": {
+                         "dir": -1, "strategy": "asia",
+                         "entry": 3689.46, "stop": 3697.68,
+                         "target": 3668.91, "stop_dist": 8.22,
+                         "entry_time": "2026-12-15 10:30:00+07:00",
+                         "signal_time": "2026-12-15 10:15:00+07:00",
+                         "lots": 0.12, "bars_held": 1,
+                         "be_armed": False, "be_stop": None,
+                         "ctx": None}}},
+                 "shadow": []}
+
+        specs = [
+            ("2026-12-15T10:45:00+07:00", 3680, 3685, 3675, 3680),
+            # Low reaches +2R trigger 3673.02, high below stop.
+            ("2026-12-15T11:00:00+07:00", 3680, 3686, 3672, 3675),
+            ("2026-12-15T11:15:00+07:00", 3675, 3680, 3670, 3678),
+        ]
+        self._run(specs, "2026-12-15T11:05:00+07:00", state=state)
+        self.assertTrue(any("Breakeven+lock armed" in t
+                            for t in self.texts))
+        self.assertEqual(len(self.photos), 1)
+        self.assertIn("🟡 ASIA · 📸 LOCK SHORT",
+                      self._captions()[0])
+        drawings = self._payloads()[0]["drawings"]
+        self.assertEqual([d["name"] for d in drawings],
+                         ["Short Position", "Order Line"])
+        self.assertEqual(drawings[1]["input"]["price"], 3687.82)
+
+    def _trade_events(self, day, n, tag="prime", start_h=18):
+        events = []
+        for i in range(n):
+            entry_t = f"{day} {start_h + i:02d}:15:00+07:00"
+            events.append({
+                "type": "setup", "strategy": tag,
+                "time": f"{day} {start_h + i:02d}:00:00+07:00",
+                "side": "LONG", "level": 3601.0 + i, "atr": 5.0})
+            events.append({
+                "type": "entry", "strategy": tag, "time": entry_t,
+                "side": "LONG", "entry": 3600.5 + i,
+                "stop": 3595.5 + i, "target": 3613.0 + i,
+                "lots": 0.2, "level": 3601.0 + i})
+            events.append({
+                "type": "exit", "strategy": tag,
+                "time": f"{day} {start_h + i:02d}:45:00+07:00",
+                "side": "LONG", "outcome": "target",
+                "exit_price": 3613.0 + i, "net_R": 1.0,
+                "pnl_usd": 100, "entry": 3600.5 + i,
+                "entry_time": entry_t, "stop": 3595.5 + i,
+                "target": 3613.0 + i, "lots": 0.2})
+        return events
+
+    def test_recap_chart_max3_and_photo_failure_marks_sent(self):
+        from datetime import date
+        (Path(self.tmp.name) / "demo_state.json").write_text(
+            json.dumps({"last_bar": "2026-12-08 00:15:00+07:00",
+                        "pending": None, "active": None}))
+        events = self._trade_events("2026-12-07", 4)
+        (Path(self.tmp.name)
+         / "demo_paper_trades.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events))
+        caption, drawings = daemon.session_recap_chart(
+            "prime", date(2026, 12, 7))
+        self.assertIn("🟢 PRIME · 📸 RECAP Mon Dec 7", caption)
+        self.assertIn("setups 4 · trades 4 · net +4.00R", caption)
+        self.assertIn("+1 more in text", caption)
+        self.assertEqual(len(drawings), 3)
+        self.assertEqual(drawings[0]["input"]["entryPrice"], 3600.5)
+        # Photo failure (even raising) never blocks recap marking.
+        sent, photos = [], []
+
+        def boom(caption, drawings, chat_id, dry_run, now):
+            photos.append((caption, drawings))
+            raise RuntimeError("photo down")
+
+        text = daemon.maybe_alive_notes(
+            datetime(2026, 12, 8, 0, 30, tzinfo=w.PP),
+            dry_run=False,
+            send_fn=lambda t, chat_id=None, dry_run=False: (
+                sent.append(t) or True),
+            photo_fn=boom)
+        self.assertIn("Session recap", text)
+        self.assertEqual(len(photos), 1)
+        notes = json.loads((Path(self.tmp.name)
+                            / "alive_notes.json").read_text())
+        self.assertEqual(notes["prime"]["recap_date"], "2026-12-07")
+        # Quiet session: plain chart, quiet caption.
+        (Path(self.tmp.name)
+         / "demo_paper_trades.jsonl").write_text("")
+        caption, drawings = daemon.session_recap_chart(
+            "asia", date(2026, 12, 7))
+        self.assertIn("quiet session", caption)
+        self.assertEqual(drawings, [])
+
+    def test_digest_chart_most_recent3_and_quiet(self):
+        events = (self._trade_events("2026-12-14", 2, tag="asia",
+                                     start_h=9)
+                  + self._trade_events("2026-12-14", 2, tag="prime",
+                                       start_h=18))
+        (Path(self.tmp.name)
+         / "demo_paper_trades.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events))
+        now = w.parse_dt("2026-12-15T08:00:00+07:00")
+        caption, drawings = w.demo_digest_chart(w.empty_state(),
+                                                now=now)
+        self.assertIn("📸 DIGEST Mon Dec 14", caption)
+        self.assertIn("trades 4 · combined net +4.00R", caption)
+        self.assertIn("+1 more in text", caption)
+        self.assertEqual(len(drawings), 3)
+        # Most recent 3: last drawn is the final Prime trade.
+        self.assertEqual(drawings[-1]["input"]["entryPrice"],
+                         3601.5)
+        (Path(self.tmp.name)
+         / "demo_paper_trades.jsonl").write_text("")
+        caption, drawings = w.demo_digest_chart(w.empty_state(),
+                                                now=now)
+        self.assertIn("quiet day", caption)
+        self.assertEqual(drawings, [])
+
+    def test_digest_sends_photo_after_text(self):
+        orig_text, orig_chart = w.demo_digest_text, w.demo_digest_chart
+        w.demo_digest_text = lambda state: "digest text"
+        w.demo_digest_chart = lambda state, now=None: (
+            "📋 📸 DIGEST test · OANDA:XAUUSD 15m",
+            w.progress_drawings(3601.0))
+        try:
+            rc = w.main(["--chat-id", "7989720061", "--digest"])
+        finally:
+            w.demo_digest_text, w.demo_digest_chart = (
+                orig_text, orig_chart)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.texts, ["digest text"])
+        self.assertEqual(len(self.photos), 1)
+        self.assertIn("📸 DIGEST test", self._captions()[0])
+        self.assertNotIn("studies", self._payloads()[0])
 
     def test_sync_never_includes_chart_key(self):
         (Path(self.tmp.name) / ".chart_img_key").write_text(self.KEY)

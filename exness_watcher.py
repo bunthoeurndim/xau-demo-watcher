@@ -28,12 +28,17 @@ stays light. Rule logic is IDENTICAL to the original:
 Feeds the demo auto-trader: state in $DATA_DIR/demo_state.json, log in
 $DATA_DIR/demo_paper_trades.jsonl. Telegram alerts are tagged DEMO and
 sent direct to api.telegram.org (see telegram.py). No Muse helper.
-Chart snapshots (2026-12-14, Master B approved): after a setup or
-entry alert is actually sent, a 15m OANDA:XAUUSD chart PNG from
-chart-img follows as a Telegram photo (visual context only -- OANDA
-feed, not Exness; never a signal input). Phone-side so no VM agent
-wake-up is spent. Fail-open: no key / cap reached / fetch or send
-failure never affects the text alert or trading logic. Key from env
+Chart snapshots (2026-12-14, Master B approved): after a setup,
+progress, entry, breakeven-lock or exit alert is actually sent, a
+15m OANDA:XAUUSD chart PNG from chart-img follows as a Telegram
+photo with the event drawn on it (waiting/stop/target lines,
+position box, lock/exit order line; NO volume indicator). Session
+recaps and the morning digest get a reporting chart with the
+session's/day's trades as position boxes (max 3, the free-plan
+studies+drawings limit). Visual context only -- OANDA feed, not
+Exness; never a signal input. Phone-side so no VM agent wake-up is
+spent. Fail-open: no key / cap reached / fetch or send failure
+never affects the text alert or trading logic. Key from env
 CHART_IMG_API_KEY or $DATA_DIR/.chart_img_key (deployment env is
 frozen at creation, so the file is the expected route); phone cap
 20/day of the free plan's 50, leaving headroom for on-demand use.
@@ -578,8 +583,9 @@ def maybe_alert(text, bar_time, chat_id, dry_run, now):
 
 
 # --- Chart snapshots (chart-img -> Telegram photo) -------------------
-# After a setup/entry text alert is actually sent, follow it with a
-# 15m chart photo so Master B sees what the bot saw. Visual context
+# After an event text alert/report is actually sent, follow it with
+# a 15m chart photo with the event drawn on it (no volume), so
+# Master B sees what will happen / what happened. Visual context
 # only (OANDA feed); fail-open everywhere; the key value is never
 # logged or printed.
 CHART_IMG_URL = "https://api.chart-img.com/v2/tradingview/advanced-chart"
@@ -693,14 +699,214 @@ def chart_health(now=None):
     return out
 
 
-def fetch_chart_png(key, timeout=15):
-    """One 15m OANDA:XAUUSD snapshot PNG from chart-img API v2.
-    Asia/Bangkok timezone (same UTC+7; Phnom_Penh is rejected 422).
-    Raises on failure; caller fails open. Key never logged."""
+# Drawing colours (verified live in the 2026-12-14 samples).
+CHART_BLUE = "rgb(41,98,255)"
+CHART_RED = "rgb(242,54,69)"
+CHART_GREEN = "rgb(8,153,129)"
+CHART_ORANGE = "rgb(255,183,77)"
+CHART_MAX_DRAWINGS = 3  # free plan: studies + drawings <= 3
+
+
+def _chart_num(value):
+    """Float or None (bool/NaN/inf rejected) for drawing prices."""
+    try:
+        if isinstance(value, bool):
+            return None
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
+
+
+def _chart_iso_z(value, fallback=None):
+    """ISO8601 UTC 'Z' string for a drawing startDatetime. Accepts
+    a datetime or a stored fmt_dt string; falls back to `fallback`
+    (same forms), else now-2h. Never raises."""
+    for cand in (value, fallback):
+        if cand is None:
+            continue
+        try:
+            dt = cand if isinstance(cand, datetime) else parse_dt(cand)
+            return dt.astimezone(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.000Z")
+        except Exception:
+            continue
+    return (datetime.now(timezone.utc) - timedelta(hours=2)).strftime(
+        "%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def _hline(price, text, color, width=2, style=0):
+    return {"name": "Horizontal Line",
+            "input": {"price": round(price, 2), "text": text},
+            "override": {"lineColor": color, "textColor": color,
+                         "lineWidth": width, "lineStyle": style,
+                         "fontSize": 13, "fontBold": True,
+                         "horzLabelAlign": "left",
+                         "showPrice": True}}
+
+
+def _position_drawing(direction, entry, stop, target, start):
+    """Long/Short Position drawing, or None when the levels are
+    invalid for the direction (API would 422; caller falls back
+    to a plain chart instead)."""
+    entry, stop, target = (_chart_num(entry), _chart_num(stop),
+                           _chart_num(target))
+    if entry is None or stop is None or target is None:
+        return None
+    if direction == 1 and not stop < entry < target:
+        return None
+    if direction == -1 and not target < entry < stop:
+        return None
+    if direction not in (1, -1):
+        return None
+    return {"name": "Long Position" if direction == 1
+            else "Short Position",
+            "input": {"startDatetime": _chart_iso_z(start),
+                      "entryPrice": round(entry, 2),
+                      "targetPrice": round(target, 2),
+                      "stopPrice": round(stop, 2)},
+            "override": {"showPrice": True, "showStats": True,
+                         "showCompact": True, "fontSize": 12}}
+
+
+def _order_line(price, text, lots, color, bg):
+    price = _chart_num(price)
+    if price is None:
+        return None
+    return {"name": "Order Line",
+            "input": {"text": text,
+                      "quantity": f"{lots} lots",
+                      "price": round(price, 2)},
+            "override": {"lineColor": color,
+                         "bodyTextColor": color,
+                         "quantityBackgroundColor": bg,
+                         "fontSize": 12}}
+
+
+def _trade_start(trade):
+    """Drawing start for a trade dict: breakout/setup candle when
+    stored, else entry time minus 2h."""
+    if trade.get("signal_time"):
+        return trade["signal_time"]
+    entry_time = trade.get("entry_time") or trade.get("time")
+    if entry_time:
+        try:
+            dt = (entry_time if isinstance(entry_time, datetime)
+                  else parse_dt(entry_time))
+            return dt - timedelta(hours=2)
+        except Exception:
+            pass
+    return None
+
+
+def _trade_direction(trade):
+    d = trade.get("dir")
+    if d in (1, -1):
+        return d
+    side = str(trade.get("side", "")).upper()
+    return 1 if side == "LONG" else -1 if side == "SHORT" else None
+
+
+def _trade_position(trade):
+    return _position_drawing(_trade_direction(trade),
+                             trade.get("entry"), trade.get("stop"),
+                             trade.get("target"),
+                             _trade_start(trade))
+
+
+def setup_drawings(direction, level, atr):
+    """Setup chart: bold waiting line + dotted stop/target preview
+    (entry assumed at the level; previews are direction-aware)."""
+    level, atr = _chart_num(level), _chart_num(atr)
+    if level is None or direction not in (1, -1):
+        return []
+    side = "LONG" if direction == 1 else "SHORT"
+    drawings = [_hline(level, f"WAITING - touch to enter {side}",
+                       CHART_BLUE, width=3)]
+    if atr is not None and atr > 0:
+        drawings.append(_hline(level - direction * atr,
+                               "stop preview", CHART_RED,
+                               width=1, style=1))
+        drawings.append(_hline(
+            level + direction * TARGET_MULT * atr,
+            "target preview 2.5R", CHART_GREEN, width=1, style=1))
+    return drawings
+
+
+def progress_drawings(level):
+    level = _chart_num(level)
+    if level is None:
+        return []
+    return [_hline(level,
+                   f"WAITING candle {RETEST_WINDOW // 2} "
+                   f"of {RETEST_WINDOW}",
+                   CHART_BLUE, width=3)]
+
+
+def entry_drawings(trade):
+    pos = _trade_position(trade)
+    return [pos] if pos else []
+
+
+def be_drawings(trade, be_stop, lots):
+    """BE-lock chart: original position box + orange LOCK order
+    line. The lock stop must NOT be the position stopPrice (it is
+    past entry; the API rejects it with 422)."""
+    drawings = entry_drawings(trade)
+    line = _order_line(be_stop, "LOCK stop +0.2R", lots,
+                       CHART_ORANGE, "rgba(255,183,77,1)")
+    if line:
+        drawings.append(line)
+    return drawings[:CHART_MAX_DRAWINGS]
+
+
+def exit_drawings(trade, outcome, exit_price, net_r, lots):
+    """Exit chart: original position box (original stop even for a
+    breakeven_lock exit) + EXIT order line, green/red by R sign."""
+    drawings = entry_drawings(trade)
+    r = _chart_num(net_r) or 0.0
+    color = CHART_GREEN if r > 0 else CHART_RED
+    bg = ("rgba(8,153,129,1)" if r > 0 else "rgba(242,54,69,1)")
+    line = _order_line(exit_price,
+                       f"EXIT {outcome} {r:+.2f}R", lots, color, bg)
+    if line:
+        drawings.append(line)
+    return drawings[:CHART_MAX_DRAWINGS]
+
+
+def trades_drawings(trades, limit=CHART_MAX_DRAWINGS):
+    """Position boxes for up to `limit` trades (invalid levels are
+    skipped, never sent). No studies, so drawings alone must stay
+    within the free-plan limit."""
+    out = []
+    for trade in trades or []:
+        if len(out) >= limit:
+            break
+        pos = _trade_position(trade)
+        if pos:
+            out.append(pos)
+    return out
+
+
+def chart_payload(drawings=None):
+    """chart-img v2 payload: 15m OANDA:XAUUSD, dark, NO studies
+    (Master B removed the volume indicator 2026-12-14). Drawings
+    are capped at the free-plan limit; invalid/empty = plain."""
     payload = {"symbol": "OANDA:XAUUSD", "interval": "15m",
                "width": 800, "height": 600, "theme": "dark",
-               "timezone": "Asia/Bangkok",
-               "studies": [{"name": "Volume"}]}
+               "timezone": "Asia/Bangkok"}
+    drawings = [d for d in (drawings or []) if isinstance(d, dict)]
+    if drawings:
+        payload["drawings"] = drawings[:CHART_MAX_DRAWINGS]
+    return payload
+
+
+def fetch_chart_png(key, timeout=15, drawings=None):
+    """One 15m OANDA:XAUUSD snapshot PNG from chart-img API v2,
+    with optional event drawings (no studies/volume).
+    Asia/Bangkok timezone (same UTC+7; Phnom_Penh is rejected 422).
+    Raises on failure; caller fails open. Key never logged."""
+    payload = chart_payload(drawings)
     req = urllib.request.Request(
         CHART_IMG_URL, data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json",
@@ -714,12 +920,12 @@ def fetch_chart_png(key, timeout=15):
     return body
 
 
-def maybe_chart_snapshot(strat, kind, side, summary, bar_time,
-                         chat_id, dry_run, now):
-    """Best-effort chart photo after a setup/entry alert was sent.
-    kind is 'BREAKOUT' or 'ENTRY'. Returns True only if the photo
-    was sent. Every failure path is silent-but-logged and returns
-    False; trading/alert logic is never affected."""
+def maybe_chart_photo(caption, drawings, chat_id, dry_run, now):
+    """Best-effort chart photo after its text alert/report was
+    sent. Returns True only if the photo was sent. Every failure
+    path is silent-but-logged and returns False; trading/alert
+    logic is never affected. Counter increments on successful
+    fetch only; cap/key/health behavior unchanged."""
     global _chart_disabled_logged
     if dry_run:
         return False
@@ -739,7 +945,8 @@ def maybe_chart_snapshot(strat, kind, side, summary, bar_time,
                   f"{CHART_DAILY_CAP} reached", file=sys.stderr)
             return False
         try:
-            png = fetch_chart_png(key, timeout=15)
+            png = fetch_chart_png(key, timeout=15,
+                                  drawings=drawings)
         except urllib.error.HTTPError as e:
             print(f"chart fetch failed: HTTP {e.code}",
                   file=sys.stderr)
@@ -755,8 +962,6 @@ def maybe_chart_snapshot(strat, kind, side, summary, bar_time,
             today, count + 1,
             last_snapshot_at=now.astimezone(PP).isoformat(
                 timespec="seconds"))
-        caption = (f"{strat['prefix']}📸 {kind} {side} · {summary} · "
-                   f"candle {bar_time:%H:%M} · OANDA:XAUUSD 15m")
         ok = send_telegram_photo(png, caption, chat_id=chat_id,
                                  timeout=15)
         if not ok:
@@ -767,6 +972,53 @@ def maybe_chart_snapshot(strat, kind, side, summary, bar_time,
               f"{type(e).__name__}", file=sys.stderr)
         return False
 
+
+def maybe_chart_snapshot(strat, kind, side, summary, bar_time,
+                         chat_id, dry_run, now, drawings=None):
+    """Event chart photo with the standard strategy-tagged
+    caption (setup/progress/entry/BE-lock/exit)."""
+    caption = (f"{strat['prefix']}📸 {kind} {side} · {summary} · "
+               f"candle {bar_time:%H:%M} · OANDA:XAUUSD 15m")
+    return maybe_chart_photo(caption, drawings, chat_id, dry_run,
+                             now)
+
+
+def chart_trades_from_events(events, open_trades=()):
+    """Unique trades (entry events, exit-only events with levels,
+    still-open actives) as drawing-ready dicts, chronological by
+    entry time. Dedupe by entry_time; shadow/be events ignored."""
+    trades, seen = [], set()
+
+    def add(trade, entry_time):
+        key = str(entry_time) if entry_time else None
+        if key is not None:
+            if key in seen:
+                return
+            seen.add(key)
+        trades.append(trade)
+
+    for ev in events or []:
+        if ev.get("type") == "entry":
+            add(dict(ev), ev.get("time"))
+        elif ev.get("type") == "exit":
+            # Closed in-window but entered before it. Newer logs
+            # carry stop/target on the exit event (drawable);
+            # older ones still count as a trade in captions even
+            # though trades_drawings will skip them.
+            add(dict(ev), ev.get("entry_time"))
+    for active in open_trades or ():
+        if isinstance(active, dict):
+            add(dict(active), active.get("entry_time"))
+
+    def sort_key(trade):
+        raw = trade.get("entry_time") or trade.get("time")
+        try:
+            return parse_dt(raw)
+        except Exception:
+            return datetime.max.replace(tzinfo=PP)
+
+    trades.sort(key=sort_key)
+    return trades
 
 def log_event(event):
     p = log_path()
@@ -1130,6 +1382,67 @@ def demo_digest_text(state):
     return "\n".join(L)
 
 
+
+def demo_digest_chart(state, now=None):
+    """(caption, drawings) for the morning-digest reporting chart:
+    previous day's Prime+Asia trades as position boxes (most
+    recent 3 -- free-plan drawing limit), plain chart when no
+    trades. Same last-session windows as demo_digest_text.
+    Fail-open: any data problem yields a plain chart."""
+    try:
+        normalize_state(state)
+        now = now or now_pp()
+        today = now.replace(hour=0, minute=0, second=0,
+                            microsecond=0)
+        yesterday = today - timedelta(days=1)
+        windows = {
+            "prime": (yesterday + timedelta(hours=15),
+                      today + timedelta(hours=5)),
+            "asia": (yesterday + timedelta(hours=4),
+                     yesterday + timedelta(hours=21)),
+        }
+        events = []
+        net_r = 0.0
+        for ev in load_events():
+            tag = str(ev.get("strategy", "prime"))
+            lo_hi = windows.get(tag)
+            if not lo_hi:
+                continue
+            lo, hi = lo_hi
+            if lo <= ev["_t"] < hi:
+                events.append(ev)
+                if ev.get("type") == "exit":
+                    net_r += ev.get("net_R", 0) or 0
+        open_trades = []
+        for tag in STRATEGY_ORDER:
+            active = state["strategies"][tag].get("active")
+            if not isinstance(active, dict):
+                continue
+            try:
+                entered = parse_dt(active["entry_time"])
+            except Exception:
+                continue
+            lo, hi = windows[tag]
+            if lo <= entered < hi:
+                open_trades.append(active)
+        trades = chart_trades_from_events(events, open_trades)
+        # Most recent 3 drawable trades, chronological order.
+        drawings = list(reversed(
+            trades_drawings(list(reversed(trades)))))
+        caption = (f"📋 📸 DIGEST {yesterday:%a %b} "
+                   f"{yesterday.day} · 🟢 PRIME + 🟡 ASIA · "
+                   f"trades {len(trades)} · combined net "
+                   f"{net_r:+.2f}R")
+        if len(trades) > len(drawings):
+            caption += (f" · +{len(trades) - len(drawings)} "
+                        f"more in text")
+        if not trades:
+            caption += " · quiet day"
+        caption += " · OANDA:XAUUSD 15m"
+        return caption, drawings
+    except Exception:
+        return ("📋 📸 DIGEST · OANDA:XAUUSD 15m", [])
+
 def _alert(strat, text, bar_time, chat_id, dry_run, now):
     """Strategy-tagged alert; body/structure unchanged from 885d668."""
     return maybe_alert(strat["prefix"] + text, bar_time, chat_id,
@@ -1227,7 +1540,7 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
                 a["be_armed"] = True
                 a["be_stop"] = be_stop
                 side = "LONG" if direction == 1 else "SHORT"
-                _alert(strat,
+                sent = _alert(strat,
                        f"🔒 Breakeven+lock armed — {side} (DEMO)\n"
                        f"Price reached +2R on the {t:%H:%M} candle "
                        f"(entry ${a['entry']:,.2f})\n"
@@ -1236,6 +1549,15 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
                        f"Worst case is now a small locked profit "
                        f"instead of a loss.",
                        t, chat_id, dry_run, now)
+                if sent:
+                    maybe_chart_snapshot(
+                        strat, "LOCK", side,
+                        f"stop ${be_stop:,.2f}", t, chat_id,
+                        dry_run, now,
+                        drawings=be_drawings(
+                            a, be_stop,
+                            a.get("lots") or floor_lots(
+                                a["stop_dist"])))
                 event = {"type": "be_armed", "strategy": tag,
                          "time": fmt_dt(t), "side": side,
                          "entry": a["entry"],
@@ -1260,12 +1582,24 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
             f"entry was ${a['entry']:,.2f}\n"
             f"Result: {net_r:+.2f}R ({pnl:+d}$) · "
             f"{a['bars_held']} candles held.")
-    _alert(strat, text, t, chat_id, dry_run, now)
+    if _alert(strat, text, t, chat_id, dry_run, now):
+        maybe_chart_snapshot(
+            strat, "EXIT", side,
+            f"{outcome} {net_r:+.2f}R", t, chat_id, dry_run, now,
+            drawings=exit_drawings(
+                a, outcome, exit_price, net_r,
+                a.get("lots") or floor_lots(a["stop_dist"])))
+    # stop/target/lots/signal_time ride along so recap/digest
+    # charts can draw a trade that closed in their window but
+    # was entered before it.
     log_event({"type": "exit", "strategy": tag, "time": fmt_dt(t),
                "side": side, "outcome": outcome,
                "exit_price": round(exit_price, 2),
                "net_R": round(net_r, 2), "pnl_usd": pnl,
-               "entry": a["entry"], "entry_time": a["entry_time"]})
+               "entry": a["entry"], "entry_time": a["entry_time"],
+               "stop": a["stop"], "target": a["target"],
+               "lots": a.get("lots") or floor_lots(a["stop_dist"]),
+               "signal_time": a.get("signal_time")})
     log_journal({"type": "exit", "strategy": tag, "time": fmt_dt(t),
                  "side": side, "outcome": outcome,
                  "exit_price": round(exit_price, 2),
@@ -1395,6 +1729,8 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
                           "target": round(target, 2),
                           "stop_dist": round(stop_dist, 2),
                           "entry_time": fmt_dt(t), "bars_held": 0,
+                          "lots": lots,
+                          "signal_time": p.get("signal_time"),
                           "ctx": ctx}
         if tag == BE_STRATEGY:
             # Asia breakeven+lock experiment state (Prime active
@@ -1410,13 +1746,15 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
                 f"Max hold {MAX_BARS} candles\n"
                 f"Context: {fmt_context(ctx)}")
         if _alert(strat, text, t, chat_id, dry_run, now):
-            maybe_chart_snapshot(strat, "ENTRY", side,
-                                 f"entry ${entry:,.2f}", t,
-                                 chat_id, dry_run, now)
+            maybe_chart_snapshot(
+                strat, "ENTRY", side, f"entry ${entry:,.2f}", t,
+                chat_id, dry_run, now,
+                drawings=entry_drawings(slot["active"]))
         log_event({"type": "entry", "strategy": tag, "time": fmt_dt(t),
                    "side": side, "entry": round(entry, 2),
                    "stop": round(stop, 2), "target": round(target, 2),
-                   "lots": lots, "level": p["level"]})
+                   "lots": lots, "level": p["level"],
+                   "signal_time": p.get("signal_time")})
         log_journal({"type": "entry", "strategy": tag, "time": fmt_dt(t),
                      "side": side, "entry": round(entry, 2),
                      "stop": round(stop, 2), "target": round(target, 2),
@@ -1449,13 +1787,19 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
         # so the pending setup can be followed on the chart.
         close = float(row["close"])
         dist = abs(close - p["level"])
-        _alert(strat,
-               f"⏳ STILL WAITING — {side} (DEMO)\n"
-               f"Candle {candle_no} of {RETEST_WINDOW} · deadline "
-               f"{parse_dt(p['deadline']):%H:%M}\n"
-               f"Waiting price ${p['level']:,.2f} · price now "
-               f"${close:,.2f} (${dist:,.2f} away).",
-               t, chat_id, dry_run, now)
+        if _alert(strat,
+                  f"⏳ STILL WAITING — {side} (DEMO)\n"
+                  f"Candle {candle_no} of {RETEST_WINDOW} · deadline "
+                  f"{parse_dt(p['deadline']):%H:%M}\n"
+                  f"Waiting price ${p['level']:,.2f} · price now "
+                  f"${close:,.2f} (${dist:,.2f} away).",
+                  t, chat_id, dry_run, now):
+            maybe_chart_snapshot(
+                strat, "PROGRESS", side,
+                f"candle {candle_no} of {RETEST_WINDOW} · "
+                f"waiting ${p['level']:,.2f}", t, chat_id,
+                dry_run, now,
+                drawings=progress_drawings(p["level"]))
 
 
 def _claim_setup(tag, strat, slot, row, k, feats, direction,
@@ -1495,9 +1839,10 @@ def _claim_setup(tag, strat, slot, row, k, feats, direction,
             f"{bias_line}\n"
             f"Context: {fmt_context(ctx)}")
     if _alert(strat, text, t, chat_id, dry_run, now):
-        maybe_chart_snapshot(strat, "BREAKOUT", side,
-                             f"waiting ${level:,.2f}", t,
-                             chat_id, dry_run, now)
+        maybe_chart_snapshot(
+            strat, "BREAKOUT", side, f"waiting ${level:,.2f}", t,
+            chat_id, dry_run, now,
+            drawings=setup_drawings(direction, level, atr))
     log_event({"type": "setup", "strategy": tag, "time": fmt_dt(t),
                "side": side, "level": round(level, 2),
                "atr": round(atr, 2)})
@@ -1632,7 +1977,11 @@ def main(argv=None):
 
     if args.digest:
         state = load_state()
-        send_alert(demo_digest_text(state), args.chat_id, args.dry_run)
+        if send_alert(demo_digest_text(state), args.chat_id,
+                      args.dry_run):
+            caption, drawings = demo_digest_chart(state, now=now)
+            maybe_chart_photo(caption, drawings, args.chat_id,
+                              args.dry_run, now)
         return 0
 
     if not args.force:

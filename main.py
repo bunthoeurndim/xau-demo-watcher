@@ -76,7 +76,7 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.1.6-homedroid"
+VERSION = "1.1.7-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
@@ -602,7 +602,38 @@ def session_recap_text(tag, session_date):
     return "\n".join(lines)
 
 
-def maybe_alive_notes(now, dry_run=False, send_fn=None):
+
+def session_recap_chart(tag, session_date):
+    """(caption, drawings) for the session-recap reporting chart:
+    the session's closed+open trades as position boxes (first 3 --
+    free-plan drawing limit), plain chart on a quiet session.
+    Fail-open: any data problem yields a plain chart."""
+    label = "🟢 PRIME" if tag == "prime" else "🟡 ASIA"
+    try:
+        events = _session_events(tag, session_date)
+        setups = [e for e in events if e.get("type") == "setup"]
+        exits = [e for e in events if e.get("type") == "exit"]
+        net_r = sum(e.get("net_R", 0) or 0 for e in exits)
+        open_trade = _open_trade(tag, session_date)
+        trades = watcher.chart_trades_from_events(
+            events, [open_trade] if open_trade else [])
+        drawings = watcher.trades_drawings(trades)
+        caption = (f"{label} · 📸 RECAP {session_date:%a %b} "
+                   f"{session_date.day} · setups {len(setups)} · "
+                   f"trades {len(trades)} · net {net_r:+.2f}R")
+        if len(trades) > len(drawings):
+            caption += (f" · +{len(trades) - len(drawings)} "
+                        f"more in text")
+        if not trades:
+            caption += " · quiet session"
+        caption += " · OANDA:XAUUSD 15m"
+        return caption, drawings
+    except Exception:
+        return (f"{label} · 📸 RECAP {session_date:%a %b} "
+                f"{session_date.day} · OANDA:XAUUSD 15m", [])
+
+def maybe_alive_notes(now, dry_run=False, send_fn=None,
+                      photo_fn=None):
     """Send the session-start notes and end-of-session recaps when
     due, per strategy (Prime evening, Asia daytime), tagged.
     Called once per loop iteration (after run_check). Returns the
@@ -613,6 +644,7 @@ def maybe_alive_notes(now, dry_run=False, send_fn=None):
     persists, so testing never consumes a real note or recap."""
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "7989720061")
     send = send_fn or send_telegram
+    photo = photo_fn or watcher.maybe_chart_photo
     sent_texts = []
     try:
         notes = load_alive_notes()
@@ -666,11 +698,21 @@ def maybe_alive_notes(now, dry_run=False, send_fn=None):
                 sent_texts.append(text)
                 return
             if ok:
+                # Mark on text success first: a photo failure must
+                # never block or resend the recap.
                 slot["recap_date"] = session_date.isoformat()
                 slot.pop("quiet_sent", None)
                 persist()
                 log(f"session recap sent: {text}")
                 sent_texts.append(text)
+                try:
+                    caption, drawings = session_recap_chart(
+                        tag, session_date)
+                    photo(caption, drawings, chat_id, dry_run,
+                          now)
+                except Exception as e:
+                    log("session recap chart failed (non-fatal): "
+                        f"{type(e).__name__}")
             else:
                 log("session recap send failed (will retry next run)")
 
