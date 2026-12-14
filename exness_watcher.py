@@ -28,6 +28,15 @@ stays light. Rule logic is IDENTICAL to the original:
 Feeds the demo auto-trader: state in $DATA_DIR/demo_state.json, log in
 $DATA_DIR/demo_paper_trades.jsonl. Telegram alerts are tagged DEMO and
 sent direct to api.telegram.org (see telegram.py). No Muse helper.
+Chart snapshots (2026-12-14, Master B approved): after a setup or
+entry alert is actually sent, a 15m OANDA:XAUUSD chart PNG from
+chart-img follows as a Telegram photo (visual context only -- OANDA
+feed, not Exness; never a signal input). Phone-side so no VM agent
+wake-up is spent. Fail-open: no key / cap reached / fetch or send
+failure never affects the text alert or trading logic. Key from env
+CHART_IMG_API_KEY or $DATA_DIR/.chart_img_key (deployment env is
+frozen at creation, so the file is the expected route); phone cap
+20/day of the free plan's 50, leaving headroom for on-demand use.
 
 Intelligence (2026-12-10): the watcher also computes the OpenMobius
 FVG / order-block / displacement context for each setup and entry
@@ -47,13 +56,15 @@ import json
 import math
 import os
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from exness_client import ExnessClient, data_dir, load_credentials  # noqa: E402
-from telegram import send_telegram  # noqa: E402
+from telegram import send_telegram, send_telegram_photo  # noqa: E402
 
 try:
     from zoneinfo import ZoneInfo
@@ -564,6 +575,133 @@ def maybe_alert(text, bar_time, chat_id, dry_run, now):
         return send_alert(text, chat_id, dry_run)
     print(f"[SKIPPED stale alert] {text}")
     return False
+
+
+# --- Chart snapshots (chart-img -> Telegram photo) -------------------
+# After a setup/entry text alert is actually sent, follow it with a
+# 15m chart photo so Master B sees what the bot saw. Visual context
+# only (OANDA feed); fail-open everywhere; the key value is never
+# logged or printed.
+CHART_IMG_URL = "https://api.chart-img.com/v2/tradingview/advanced-chart"
+CHART_DAILY_CAP = 20  # free plan is 50/day; leave VM headroom
+_chart_disabled_logged = False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Never follow a redirect with the API key attached.
+    def redirect_request(self, *args):
+        raise RuntimeError("redirect refused")
+
+
+def chart_key():
+    """chart-img API key: env first, then $DATA_DIR/.chart_img_key
+    (Homedroid deployment env is frozen at creation, so the file is
+    the expected route). None when absent/empty = feature off."""
+    key = os.environ.get("CHART_IMG_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        key = (data_dir() / ".chart_img_key").read_text().strip()
+    except OSError:
+        return None
+    return key or None
+
+
+def _chart_counter_path():
+    return data_dir() / "chart_snapshots.json"
+
+
+def _chart_count_today(today):
+    """Snapshots fetched on `today` (YYYY-MM-DD, Phnom Penh).
+    Corrupt/missing/stale counter fails open to 0."""
+    try:
+        d = json.loads(_chart_counter_path().read_text())
+        if d.get("date") == today:
+            return max(int(d.get("count", 0)), 0)
+    except Exception:
+        pass
+    return 0
+
+
+def _chart_count_save(today, count):
+    try:
+        p = _chart_counter_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"date": today, "count": count}))
+    except OSError as e:
+        print(f"chart counter save failed (non-fatal): {e}",
+              file=sys.stderr)
+
+
+def fetch_chart_png(key, timeout=15):
+    """One 15m OANDA:XAUUSD snapshot PNG from chart-img API v2.
+    Asia/Bangkok timezone (same UTC+7; Phnom_Penh is rejected 422).
+    Raises on failure; caller fails open. Key never logged."""
+    payload = {"symbol": "OANDA:XAUUSD", "interval": "15m",
+               "width": 800, "height": 600, "theme": "dark",
+               "timezone": "Asia/Bangkok",
+               "studies": [{"name": "Volume"}]}
+    req = urllib.request.Request(
+        CHART_IMG_URL, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json",
+                 "x-api-key": key},
+        method="POST")
+    opener = urllib.request.build_opener(_NoRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        body = resp.read()
+    if not body.startswith(b"\x89PNG"):
+        raise ValueError("chart-img response is not a PNG")
+    return body
+
+
+def maybe_chart_snapshot(strat, kind, side, summary, bar_time,
+                         chat_id, dry_run, now):
+    """Best-effort chart photo after a setup/entry alert was sent.
+    kind is 'BREAKOUT' or 'ENTRY'. Returns True only if the photo
+    was sent. Every failure path is silent-but-logged and returns
+    False; trading/alert logic is never affected."""
+    global _chart_disabled_logged
+    if dry_run:
+        return False
+    try:
+        key = chart_key()
+        if not key:
+            if not _chart_disabled_logged:
+                print("chart snapshots disabled: no chart-img key "
+                      "(env CHART_IMG_API_KEY or "
+                      "$DATA_DIR/.chart_img_key)", file=sys.stderr)
+                _chart_disabled_logged = True
+            return False
+        today = now.astimezone(PP).strftime("%Y-%m-%d")
+        count = _chart_count_today(today)
+        if count >= CHART_DAILY_CAP:
+            print(f"chart snapshot skipped: daily cap "
+                  f"{CHART_DAILY_CAP} reached", file=sys.stderr)
+            return False
+        try:
+            png = fetch_chart_png(key, timeout=15)
+        except urllib.error.HTTPError as e:
+            print(f"chart fetch failed: HTTP {e.code}",
+                  file=sys.stderr)
+            return False
+        except Exception as e:
+            print(f"chart fetch failed: {type(e).__name__}",
+                  file=sys.stderr)
+            return False
+        # Count only successful fetches (free-plan quota is spent
+        # whether or not the Telegram send then succeeds).
+        _chart_count_save(today, count + 1)
+        caption = (f"{strat['prefix']}📸 {kind} {side} · {summary} · "
+                   f"candle {bar_time:%H:%M} · OANDA:XAUUSD 15m")
+        ok = send_telegram_photo(png, caption, chat_id=chat_id,
+                                 timeout=15)
+        if not ok:
+            print("chart photo send failed", file=sys.stderr)
+        return ok
+    except Exception as e:  # fail-open, always
+        print(f"chart snapshot failed (non-fatal): "
+              f"{type(e).__name__}", file=sys.stderr)
+        return False
 
 
 def log_event(event):
@@ -1207,7 +1345,10 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
                 f"Size ~{lots} lots (${RISK_USD} risk)\n"
                 f"Max hold {MAX_BARS} candles\n"
                 f"Context: {fmt_context(ctx)}")
-        _alert(strat, text, t, chat_id, dry_run, now)
+        if _alert(strat, text, t, chat_id, dry_run, now):
+            maybe_chart_snapshot(strat, "ENTRY", side,
+                                 f"entry ${entry:,.2f}", t,
+                                 chat_id, dry_run, now)
         log_event({"type": "entry", "strategy": tag, "time": fmt_dt(t),
                    "side": side, "entry": round(entry, 2),
                    "stop": round(stop, 2), "target": round(target, 2),
@@ -1289,7 +1430,10 @@ def _claim_setup(tag, strat, slot, row, k, feats, direction,
             f"Candle 0 of {RETEST_WINDOW} · deadline candle {deadline:%H:%M}\n"
             f"{bias_line}\n"
             f"Context: {fmt_context(ctx)}")
-    _alert(strat, text, t, chat_id, dry_run, now)
+    if _alert(strat, text, t, chat_id, dry_run, now):
+        maybe_chart_snapshot(strat, "BREAKOUT", side,
+                             f"waiting ${level:,.2f}", t,
+                             chat_id, dry_run, now)
     log_event({"type": "setup", "strategy": tag, "time": fmt_dt(t),
                "side": side, "level": round(level, 2),
                "atr": round(atr, 2)})

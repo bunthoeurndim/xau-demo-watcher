@@ -3,6 +3,8 @@
 *.credentials
 *credentials*
 .credentials_demo
+.chart_img_key
+chart_snapshots.json
 demo_state.json
 demo_paper_trades.jsonl
 eurusd_bias_cache.json

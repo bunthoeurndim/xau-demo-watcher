@@ -55,7 +55,7 @@ STATE_FILES = [
     "xauusd_m15_candles.jsonl",
 ]
 FORBIDDEN_SUBSTRINGS = ("credential", "token", ".env", "private_key",
-                        "api_key")
+                        "api_key", "chart_img")
 
 
 def _is_allowed(name):

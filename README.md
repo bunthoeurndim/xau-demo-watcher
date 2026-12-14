@@ -41,6 +41,21 @@ both SL+TP sent with TP preserved — verified live on demo
 2026-12-14, watcher v1.1.4) and verifies via snapshot; on failure it
 falls back to closing via API on the paper `breakeven_lock` exit.
 
+**Chart snapshots** (approved 2026-12-14, watcher v1.1.5): after a
+setup (BREAKOUT) or entry alert is actually sent — stale-suppressed
+alerts get none — the phone fetches a 15m `OANDA:XAUUSD` chart PNG
+from chart-img and sends it as a Telegram photo with a
+strategy-tagged caption (side, waiting/entry price, candle time).
+Visual context only (OANDA feed, not Exness; never a signal input),
+phone-side so no VM agent wake-up is spent. Fail-open: no key, cap
+reached, or fetch/send failure never affects the text alert or
+trading. Key: env `CHART_IMG_API_KEY`, else file
+`$DATA_DIR/.chart_img_key` (deployment env is frozen at creation, so
+the file is the expected route — put the key alone in that file).
+Phone cap 20/day of the free plan's 50 (counter
+`$DATA_DIR/chart_snapshots.json`), leaving headroom for on-demand
+charts. The key file is never synced (sync is allow-list only).
+
 ## Files
 
 | File | What it is |
@@ -49,7 +64,7 @@ falls back to closing via API on the paper `breakeven_lock` exit.
 | `exness_watcher.py` | v13 state machine, stdlib-only port of the VM watcher (no pandas). |
 | `auto_trader.py` | Demo trader + risk gate, DEMO-guarded. |
 | `exness_client.py` | Exness API client (Ed25519 signing, GET retry x3, writes never retried). |
-| `telegram.py` | Direct `api.telegram.org/bot<token>/sendMessage` sender. |
+| `telegram.py` | Direct `api.telegram.org/bot<token>/sendMessage` + `sendPhoto` sender. |
 | `risk_gate/check.py` + `risk_gate/gate_config.json` | Pre-trade risk gate ($100 risk, $2 min stop, 1:2 RR, one position, prime hours, max 3/day, $300 daily loss cap). |
 | `config_demo.json` | Demo config (account 30000281018, USD, $100 risk, mode live). |
 | `sync.py` | State-sync snapshot/push/pull for the VM fallback. |
@@ -68,6 +83,7 @@ falls back to closing via API on the paper `breakeven_lock` exit.
 | `PORT` | no | Health endpoint port. Homedroid passes `$PORT` itself; default 3000. |
 | `STATE_SYNC_REPO` / `STATE_SYNC_TOKEN` | no | Data-repo URL + push token for state sync (fallback). Unset = sync writes a local snapshot only, no push. |
 | `HEALTH_URL` | no (watchdog) | Phone `/health` URL for the VM watchdog. |
+| `CHART_IMG_API_KEY` | no | chart-img key for setup/entry chart photos. Unset = read `$DATA_DIR/.chart_img_key`; both absent = snapshots off. Never commit it. |
 | `FALLBACK_PORT` | no (watchdog) | Port for a VM fallback run's health server (default 3001). |
 
 No credential or token value is in this repo. `.gitignore` excludes

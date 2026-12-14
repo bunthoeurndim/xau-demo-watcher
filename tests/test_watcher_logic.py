@@ -384,7 +384,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.3")
+        self.assertEqual(m.get("version"), "1.1.4")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -497,7 +497,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.3", text)
+        self.assertIn("brain v1.1.4", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -2087,6 +2087,228 @@ class TestStopMovement(unittest.TestCase):
             fake, open_pos, active, True, logs.append, notes.append))
         self.assertEqual(fake.modify_calls, [])
         self.assertEqual(logs, [])
+
+
+class TestChartSnapshots(unittest.TestCase):
+    """Chart-img Telegram photos after setup/entry alerts
+    (2026-12-14, Master B approved, phone-side). Fake HTTP only:
+    chart fetch via patched build_opener, sendPhoto via patched
+    urlopen, text alerts via patched send_telegram."""
+
+    PNG = b"\x89PNG\r\n\x1a\nfake-chart-bytes"
+    KEY = "fake-chart-key-123"
+
+    def setUp(self):
+        import telegram as tg
+        self.tg = tg
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+        os.environ["CHART_IMG_API_KEY"] = self.KEY
+        os.environ["TELEGRAM_BOT_TOKEN"] = "fake-bot-token"
+        w.usd_bias = lambda: (0, None)
+        w._chart_disabled_logged = False
+        self.texts, self.fetches, self.photos = [], [], []
+        self.fetch_error = None
+        self._orig_send = w.send_telegram
+        self._orig_opener = w.urllib.request.build_opener
+        self._orig_urlopen = tg.urllib.request.urlopen
+        w.send_telegram = lambda text, chat_id=None: (
+            self.texts.append(text) or True)
+
+        outer = self
+
+        class FakeResp:
+            def __init__(self, body):
+                self._body = body
+                self.status = 200
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                outer.fetches.append(req)
+                if outer.fetch_error is not None:
+                    raise outer.fetch_error
+                return FakeResp(outer.PNG)
+
+        w.urllib.request.build_opener = lambda *a, **k: FakeOpener()
+
+        def fake_urlopen(req, timeout=None):
+            outer.photos.append(req)
+            return FakeResp(b'{"ok": true}')
+
+        tg.urllib.request.urlopen = fake_urlopen
+
+    def tearDown(self):
+        w.send_telegram = self._orig_send
+        w.urllib.request.build_opener = self._orig_opener
+        self.tg.urllib.request.urlopen = self._orig_urlopen
+        w._chart_disabled_logged = False
+        for var in ("DATA_DIR", "CHART_IMG_API_KEY",
+                    "TELEGRAM_BOT_TOKEN"):
+            os.environ.pop(var, None)
+        self.tmp.cleanup()
+
+    def _hand(self, specs):
+        return [{"time": w.parse_dt(t), "open": o, "high": h,
+                 "low": l, "close": c, "upper": 3601.0,
+                 "lower": 3599.0, "atr": 5.0}
+                for t, o, h, l, c in specs]
+
+    def _run(self, specs, now_at, state=None):
+        if state is None:
+            state = {"last_bar": specs[0][0], "pending": None,
+                     "active": None}
+        w.advance_state(self._hand(specs), state,
+                        w.parse_dt(now_at), "7989720061", False)
+        return state
+
+    def _captions(self):
+        out = []
+        for req in self.photos:
+            body = req.data.decode(errors="replace")
+            out.append(body)
+        return out
+
+    # Breakout 18:00, retest entry 18:15, target exit 18:30,
+    # forming bar 18:45 (closed bars exclude the last).
+    WALK = [
+        ("2026-12-14T17:45:00+07:00", 3600, 3601, 3599, 3600),
+        ("2026-12-14T18:00:00+07:00", 3600, 3621, 3599, 3620),
+        ("2026-12-14T18:15:00+07:00", 3620, 3621, 3600, 3600.5),
+        ("2026-12-14T18:30:00+07:00", 3600.5, 3614, 3600, 3613.5),
+        ("2026-12-14T18:45:00+07:00", 3613.5, 3614, 3612, 3613),
+    ]
+
+    def test_setup_and_entry_send_snapshot_exit_does_not(self):
+        self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        self.assertEqual(len(self.texts), 3)  # breakout/entry/exit
+        self.assertEqual(len(self.fetches), 2)
+        self.assertEqual(len(self.photos), 2)
+        caps = self._captions()
+        self.assertIn("🟢 PRIME · 📸 BREAKOUT LONG", caps[0])
+        self.assertIn("waiting $3,601.00", caps[0])
+        self.assertIn("candle 18:00", caps[0])
+        self.assertIn("OANDA:XAUUSD 15m", caps[0])
+        self.assertIn("📸 ENTRY LONG", caps[1])
+        self.assertIn("entry $3,600.50", caps[1])
+        self.assertIn("candle 18:15", caps[1])
+        # Fetch payload/headers per chart-img API v2.
+        req = self.fetches[0]
+        self.assertEqual(req.full_url, w.CHART_IMG_URL)
+        self.assertEqual(req.get_header("X-api-key"), self.KEY)
+        payload = json.loads(req.data.decode())
+        self.assertEqual(payload["symbol"], "OANDA:XAUUSD")
+        self.assertEqual(payload["interval"], "15m")
+        self.assertEqual(payload["timezone"], "Asia/Bangkok")
+        self.assertEqual((payload["width"], payload["height"]),
+                         (800, 600))
+        # Photo is multipart sendPhoto carrying the PNG bytes.
+        self.assertIn("/sendPhoto", self.photos[0].full_url)
+        self.assertIn(self.PNG, self.photos[0].data)
+        counter = json.loads(
+            (Path(self.tmp.name) / "chart_snapshots.json").read_text())
+        self.assertEqual(counter, {"date": "2026-12-14", "count": 2})
+
+    def test_progress_and_no_trade_send_no_snapshot(self):
+        # Breakout, then price stays away: progress note at candle
+        # 6, no entry. Only the breakout snapshot may fire.
+        specs = [self.WALK[0], self.WALK[1]]
+        t0 = w.parse_dt("2026-12-14T18:15:00+07:00")
+        for i in range(7):
+            t = t0 + timedelta(minutes=15 * i)
+            specs.append((w.fmt_dt(t).replace(" ", "T"),
+                          3630, 3631, 3629, 3630))
+        # Two runs, like the phone loop: breakout alert fresh in
+        # run 1 (snapshot fires), progress note fresh in run 2
+        # (candle 6 at 19:30; no snapshot for progress).
+        state = self._run(specs[:3], "2026-12-14T18:05:00+07:00")
+        self._run(specs, "2026-12-14T19:35:00+07:00", state=state)
+        self.assertTrue(any("STILL WAITING" in t for t in self.texts))
+        self.assertEqual(len(self.fetches), 1)
+        self.assertEqual(len(self.photos), 1)
+
+    def test_stale_suppressed_alert_no_snapshot(self):
+        # now 45 min after breakout bar: claim still allowed
+        # (<=1h) but the text alert is stale-suppressed (>30m).
+        specs = self.WALK[:3] + [self.WALK[3]]
+        self._run(specs, "2026-12-14T18:46:00+07:00")
+        self.assertEqual(self.texts, [])
+        self.assertEqual(self.fetches, [])
+        self.assertEqual(self.photos, [])
+
+    def test_missing_key_disabled_no_http(self):
+        import io
+        from contextlib import redirect_stderr
+        os.environ.pop("CHART_IMG_API_KEY", None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        self.assertEqual(len(self.texts), 3)  # alerts unaffected
+        self.assertEqual(self.fetches, [])
+        self.assertEqual(self.photos, [])
+        self.assertIn("chart snapshots disabled", err.getvalue())
+        self.assertNotIn(self.KEY, err.getvalue())
+
+    def test_key_from_data_dir_file(self):
+        os.environ.pop("CHART_IMG_API_KEY", None)
+        (Path(self.tmp.name) / ".chart_img_key").write_text(
+            self.KEY + "\n")
+        self._run(self.WALK[:3] + [self.WALK[3]],
+                  "2026-12-14T18:20:00+07:00")
+        self.assertGreaterEqual(len(self.fetches), 1)
+        self.assertEqual(self.fetches[0].get_header("X-api-key"),
+                         self.KEY)
+
+    def test_daily_cap_and_rollover(self):
+        counter = Path(self.tmp.name) / "chart_snapshots.json"
+        counter.write_text(json.dumps(
+            {"date": "2026-12-14", "count": w.CHART_DAILY_CAP}))
+        self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        self.assertEqual(self.fetches, [])
+        self.assertEqual(len(self.texts), 3)
+        # Yesterday's counter does not block today; resets to today.
+        counter.write_text(json.dumps(
+            {"date": "2026-12-13", "count": w.CHART_DAILY_CAP}))
+        self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        self.assertEqual(len(self.fetches), 2)
+        self.assertEqual(json.loads(counter.read_text()),
+                         {"date": "2026-12-14", "count": 2})
+        # Corrupt counter fails open.
+        counter.write_text("{not json")
+        self.assertEqual(w._chart_count_today("2026-12-14"), 0)
+
+    def test_fetch_failure_fail_open_key_not_logged(self):
+        import io
+        import urllib.error
+        from contextlib import redirect_stderr, redirect_stdout
+        self.fetch_error = urllib.error.HTTPError(
+            w.CHART_IMG_URL, 429, "rate limited", None, None)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        self.assertEqual(len(self.texts), 3)  # alerts still sent
+        self.assertEqual(self.photos, [])
+        self.assertIn("chart fetch failed: HTTP 429", err.getvalue())
+        self.assertNotIn(self.KEY, out.getvalue() + err.getvalue())
+        # Failed fetches do not consume the counter.
+        self.assertFalse(
+            (Path(self.tmp.name) / "chart_snapshots.json").exists())
+
+    def test_sync_never_includes_chart_key(self):
+        (Path(self.tmp.name) / ".chart_img_key").write_text(self.KEY)
+        (Path(self.tmp.name) / "demo_state.json").write_text(
+            json.dumps({"last_bar": None}))
+        snap = build_snapshot(Path(self.tmp.name))
+        self.assertNotIn(self.KEY, json.dumps(snap))
+        self.assertNotIn(".chart_img_key", snap["files"])
 
 
 if __name__ == "__main__":
