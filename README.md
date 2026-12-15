@@ -100,7 +100,7 @@ degrades to `false`/`0`/`null` and never breaks `/health`.
 
 | File | What it is |
 |---|---|
-| `main.py` | Loop daemon: every 15 min (aligned to M15 closes, prime 17:45–00:15 Mon–Fri + Sat 00:00–00:15 tail) runs watcher then trader; Tue–Sat 08:00 runs the morning digest; serves `/health` on `$PORT` (default 3000). |
+| `main.py` | Loop daemon: every 15 min (wakes M15 boundary +45s so the just-closed bar processes same cycle, v1.1.10; prime 17:45–00:15 Mon–Fri + Sat 00:00–00:15 tail) runs watcher then trader; Tue–Sat 08:00 runs the morning digest; serves `/health` on `$PORT` (default 3000). |
 | `exness_watcher.py` | v13 state machine, stdlib-only port of the VM watcher (no pandas). |
 | `auto_trader.py` | Demo trader + risk gate, DEMO-guarded. |
 | `ws_events.py` | Server Events WebSocket instant TP/SL alerts (v1.1.9): stdlib RFC 6455 client, DEMO-only, fail-open; dedupe marker `demo_exit_notified` in trader state suppresses the duplicate 15-min paper exit alert. Health: `ws_connected`, `ws_last_event_at`. |

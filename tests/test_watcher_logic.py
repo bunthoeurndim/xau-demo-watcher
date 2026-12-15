@@ -198,7 +198,9 @@ class TestStateMachine(unittest.TestCase):
         ind = w.compute_indicators(bars)
         state = {"last_bar": w.fmt_dt(ind[39]["time"]),
                  "pending": None, "active": None}
-        now = w.parse_dt("2026-12-04T23:30:00+07:00")
+        # Touch bar 22:15 closes 22:30; loop wakes +45s. The 22:30
+        # bar is still forming and must not be processed yet.
+        now = w.parse_dt("2026-12-04T22:30:45+07:00")
         buf = io.StringIO()
         with redirect_stdout(buf):
             w.advance_state(ind, state, now, "7989720061", True)
@@ -384,7 +386,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.8")
+        self.assertEqual(m.get("version"), "1.1.9")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -497,7 +499,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.8", text)
+        self.assertIn("brain v1.1.9", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -1037,7 +1039,7 @@ class TestCandleSaving(unittest.TestCase):
             w.fetch_candles = orig_fetch
         self.assertEqual(rc, 0)
         saved = self._read_saved()
-        self.assertEqual(len(saved), 119,
+        self.assertEqual(len(saved), 120,
                          "main() did not save fetched bars")
 
     def test_sync_includes_candles(self):
@@ -1127,7 +1129,7 @@ class TestParallelAsia(unittest.TestCase):
     def test_asia_setup_entry_exit_tagged(self):
         state, out, _ind = self._run(
             [3620.0, 3600.5, 3610.0, 3620.0, 3630.0],
-            "2026-12-07T10:00:00+07:00", "2026-12-07T12:00:00+07:00")
+            "2026-12-07T10:00:00+07:00", "2026-12-07T10:45:45+07:00")
         events = self._events()
         self.assertEqual([e["type"] for e in events],
                          ["setup", "entry", "exit"])
@@ -1640,8 +1642,8 @@ class TestMondayCatchUp(unittest.TestCase):
                  "pending": None, "active": None}
         now = w.parse_dt("2026-12-14T09:30:00+07:00")
         w.advance_state(ind, state, now, "7989720061", True)
-        # Last closed bar is ind[-2]; marker must reach it.
-        self.assertEqual(state["last_bar"], w.fmt_dt(ind[-2]["time"]))
+        # Last bar 09:00 closed 09:15 <= now; marker must reach it.
+        self.assertEqual(state["last_bar"], w.fmt_dt(ind[-1]["time"]))
 
     def test_live_backlog_breakout_does_not_claim(self):
         # 40 flat + breakout + flat tail; breakout bar is >1h before
@@ -2364,12 +2366,20 @@ class TestChartSnapshots(unittest.TestCase):
                  "lower": 3599.0, "atr": 5.0}
                 for t, o, h, l, c in specs]
 
-    def _run(self, specs, now_at, state=None):
+    def _run(self, specs, now_at, state=None, incremental=True):
         if state is None:
             state = {"last_bar": specs[0][0], "pending": None,
                      "active": None}
-        w.advance_state(self._hand(specs), state,
-                        w.parse_dt(now_at), "7989720061", False)
+        if not incremental:
+            w.advance_state(self._hand(specs), state,
+                            w.parse_dt(now_at), "7989720061", False)
+            return state
+        # Replay like the phone loop: each bar processed 45s after
+        # its close (v1.1.10 timing), so alerts are fresh per bar.
+        for i, spec in enumerate(specs):
+            t = w.parse_dt(spec[0]) + timedelta(minutes=15, seconds=45)
+            w.advance_state(self._hand(specs[:i + 1]), state, t,
+                            "7989720061", False)
         return state
 
     def _payloads(self):
@@ -2390,11 +2400,10 @@ class TestChartSnapshots(unittest.TestCase):
         ("2026-12-14T18:00:00+07:00", 3600, 3621, 3599, 3620),
         ("2026-12-14T18:15:00+07:00", 3620, 3621, 3600, 3600.5),
         ("2026-12-14T18:30:00+07:00", 3600.5, 3614, 3600, 3613.5),
-        ("2026-12-14T18:45:00+07:00", 3613.5, 3614, 3612, 3613),
     ]
 
     def test_setup_entry_exit_send_drawn_snapshots(self):
-        self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        self._run(self.WALK, "2026-12-14T18:45:45+07:00")
         self.assertEqual(len(self.texts), 3)  # breakout/entry/exit
         self.assertEqual(len(self.fetches), 3)
         self.assertEqual(len(self.photos), 3)
@@ -2449,7 +2458,7 @@ class TestChartSnapshots(unittest.TestCase):
             (Path(self.tmp.name) / "chart_snapshots.json").read_text())
         self.assertEqual(counter, {
             "date": "2026-12-14", "count": 3,
-            "last_snapshot_at": "2026-12-14T18:30:00+07:00"})
+            "last_snapshot_at": "2026-12-14T18:45:45+07:00"})
 
     def test_progress_sends_snapshot(self):
         # Breakout, then price stays away: progress note at candle
@@ -2478,8 +2487,9 @@ class TestChartSnapshots(unittest.TestCase):
     def test_stale_suppressed_alert_no_snapshot(self):
         # now 45 min after breakout bar: claim still allowed
         # (<=1h) but the text alert is stale-suppressed (>30m).
-        specs = self.WALK[:3] + [self.WALK[3]]
-        self._run(specs, "2026-12-14T18:46:00+07:00")
+        specs = self.WALK[:3]
+        self._run(specs, "2026-12-14T18:46:00+07:00",
+                  incremental=False)
         self.assertEqual(self.texts, [])
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.photos, [])
@@ -2490,7 +2500,7 @@ class TestChartSnapshots(unittest.TestCase):
         os.environ.pop("CHART_IMG_API_KEY", None)
         err = io.StringIO()
         with redirect_stderr(err):
-            self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+            self._run(self.WALK, "2026-12-14T18:45:45+07:00")
         self.assertEqual(len(self.texts), 3)  # alerts unaffected
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.photos, [])
@@ -2501,7 +2511,7 @@ class TestChartSnapshots(unittest.TestCase):
         os.environ.pop("CHART_IMG_API_KEY", None)
         (Path(self.tmp.name) / ".chart_img_key").write_text(
             self.KEY + "\n")
-        self._run(self.WALK[:3] + [self.WALK[3]],
+        self._run(self.WALK[:3],
                   "2026-12-14T18:20:00+07:00")
         self.assertGreaterEqual(len(self.fetches), 1)
         self.assertEqual(self.fetches[0].get_header("X-api-key"),
@@ -2511,17 +2521,17 @@ class TestChartSnapshots(unittest.TestCase):
         counter = Path(self.tmp.name) / "chart_snapshots.json"
         counter.write_text(json.dumps(
             {"date": "2026-12-14", "count": w.CHART_DAILY_CAP}))
-        self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        self._run(self.WALK, "2026-12-14T18:45:45+07:00")
         self.assertEqual(self.fetches, [])
         self.assertEqual(len(self.texts), 3)
         # Yesterday's counter does not block today; resets to today.
         counter.write_text(json.dumps(
             {"date": "2026-12-13", "count": w.CHART_DAILY_CAP}))
-        self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        self._run(self.WALK, "2026-12-14T18:45:45+07:00")
         self.assertEqual(len(self.fetches), 3)
         self.assertEqual(json.loads(counter.read_text()), {
             "date": "2026-12-14", "count": 3,
-            "last_snapshot_at": "2026-12-14T18:30:00+07:00"})
+            "last_snapshot_at": "2026-12-14T18:45:45+07:00"})
         # Corrupt counter fails open.
         counter.write_text("{not json")
         self.assertEqual(w._chart_count_today("2026-12-14"), 0)
@@ -2534,7 +2544,7 @@ class TestChartSnapshots(unittest.TestCase):
             w.CHART_IMG_URL, 429, "rate limited", None, None)
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+            self._run(self.WALK, "2026-12-14T18:45:45+07:00")
         self.assertEqual(len(self.texts), 3)  # alerts still sent
         self.assertEqual(self.photos, [])
         self.assertIn("chart fetch failed: HTTP 429", err.getvalue())
@@ -2630,12 +2640,12 @@ class TestChartSnapshots(unittest.TestCase):
         self.assertIsNone(health["chart_last_snapshot_at"])
 
     def test_last_snapshot_at_persisted_and_surfaced(self):
-        self._run(self.WALK, "2026-12-14T18:30:00+07:00")
+        self._run(self.WALK, "2026-12-14T18:45:45+07:00")
         health = w.chart_health(
             w.parse_dt("2026-12-14T21:00:00+07:00"))
         self.assertEqual(health["chart_snapshots_today"], 3)
         self.assertEqual(health["chart_last_snapshot_at"],
-                         "2026-12-14T18:30:00+07:00")
+                         "2026-12-14T18:45:45+07:00")
 
     def test_drawing_builders_all_events(self):
         # Setup previews are direction-aware.
@@ -2699,7 +2709,7 @@ class TestChartSnapshots(unittest.TestCase):
 
     def test_blocked_sends_no_snapshot(self):
         w.usd_bias = lambda: (-1, None)  # shorts only; LONG blocked
-        self._run(self.WALK[:3] + [self.WALK[3]],
+        self._run(self.WALK[:3],
                   "2026-12-14T18:20:00+07:00")
         self.assertTrue(any("blocked" in t for t in self.texts))
         self.assertEqual(len(self.fetches), 1)  # breakout only
@@ -3037,6 +3047,85 @@ class TestWsEvents(unittest.TestCase):
         self.assertIn("🟡 ASIA 1 trades +1.00R", charts[0][0])
         self.assertIn("🟢 PRIME 1 trades +1.00R", charts[0][0])
 
+
+
+
+class TestLoopTiming(unittest.TestCase):
+    """+15min execution-delay fix (2026-12-15): wake boundary+45s and
+    timestamp-based closed bars, so the just-closed M15 bar processes
+    seconds after close, never a cycle late, never early."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+        self._orig_bias = w.usd_bias
+        w.usd_bias = lambda: (0, None)
+
+    def tearDown(self):
+        w.usd_bias = self._orig_bias
+        self.tmp.cleanup()
+        os.environ.pop("DATA_DIR", None)
+
+    def test_next_wake_is_boundary_plus_offset(self):
+        f = daemon.next_wake_time
+        self.assertEqual(f(w.parse_dt("2026-12-14T23:00:10+07:00")),
+                         w.parse_dt("2026-12-14T23:00:45+07:00"))
+        self.assertEqual(f(w.parse_dt("2026-12-14T23:00:45+07:00")),
+                         w.parse_dt("2026-12-14T23:15:45+07:00"))
+        self.assertEqual(f(w.parse_dt("2026-12-14T23:14:59+07:00")),
+                         w.parse_dt("2026-12-14T23:15:45+07:00"))
+        self.assertEqual(daemon.LOOP_OFFSET_SECONDS, 45)
+
+    def test_offset_wake_still_inside_digest_and_recap_windows(self):
+        wake = daemon.next_wake_time(
+            w.parse_dt("2026-12-15T07:59:50+07:00"))  # Tue
+        self.assertEqual(wake, w.parse_dt("2026-12-15T08:00:45+07:00"))
+        daemon.STATUS["digest_date"] = None
+        self.assertTrue(daemon.digest_due(wake))
+        for t in ("2026-12-15T00:15:45+07:00",
+                  "2026-12-15T16:15:45+07:00"):
+            mins = w.parse_dt(t).hour * 60 + w.parse_dt(t).minute
+            self.assertIn(mins, (15, 16 * 60 + 15))
+
+    def _timed_bars(self):
+        t0 = w.parse_dt("2026-12-14T22:45:00+07:00")
+        return [{"time": t0 + timedelta(minutes=15 * i),
+                 "open": 3600.0, "high": 3601.0, "low": 3599.0,
+                 "close": 3600.0} for i in range(3)]  # 22:45,23:00,23:15
+
+    def test_closed_bars_by_timestamp(self):
+        bars = self._timed_bars()
+        # 45s after the 23:15 boundary: 23:00 bar closed, 23:15 forming.
+        got = w.closed_bars(bars, w.parse_dt("2026-12-14T23:15:45+07:00"))
+        self.assertEqual([b["time"] for b in got],
+                         [bars[0]["time"], bars[1]["time"]])
+        # Before the boundary the 23:00 bar is still forming: excluded.
+        got = w.closed_bars(bars, w.parse_dt("2026-12-14T23:14:59+07:00"))
+        self.assertEqual([b["time"] for b in got], [bars[0]["time"]])
+        # Exactly at close time it counts as closed.
+        got = w.closed_bars(bars, w.parse_dt("2026-12-14T23:15:00+07:00"))
+        self.assertEqual(len(got), 2)
+
+    def test_just_closed_bar_processed_once_at_offset_wake(self):
+        # 45 flat bars from 12:00; last bar 23:00 closes 23:15.
+        t0 = w.parse_dt("2026-12-14T12:00:00+07:00")
+        bars = [{"time": t0 + timedelta(minutes=15 * i),
+                 "open": 3600.0, "high": 3601.0, "low": 3599.0,
+                 "close": 3600.0} for i in range(45)]
+        ind = w.compute_indicators(bars)
+        self.assertEqual(ind[-1]["time"],
+                         w.parse_dt("2026-12-14T23:00:00+07:00"))
+        state = {"last_bar": w.fmt_dt(ind[-2]["time"]),
+                 "pending": None, "active": None}
+        now = w.parse_dt("2026-12-14T23:15:45+07:00")  # boundary+45s
+        _s, processed = w.advance_state(ind, state, now,
+                                        "7989720061", True)
+        self.assertEqual(processed, 1)  # just-closed bar, same cycle
+        self.assertEqual(state["last_bar"], w.fmt_dt(ind[-1]["time"]))
+        # Next cycle: no duplicate processing.
+        _s, processed = w.advance_state(ind, state, now,
+                                        "7989720061", True)
+        self.assertEqual(processed, 0)
 
 
 if __name__ == "__main__":

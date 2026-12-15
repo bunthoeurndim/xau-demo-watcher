@@ -2,8 +2,9 @@
 """Loop daemon: XAU/USD demo watcher + demo trader, Homedroid edition.
 
 Replaces the Muse cron (xau-demo-trader, every 15 min) with a
-long-running process on the phone. Every 15 minutes, aligned to M15 bar
-closes, it runs one watcher check then one demo-trader check, exactly
+long-running process on the phone. Every 15 minutes, waking 45s after
+the M15 bar close (v1.1.10, so the just-closed bar processes in the
+same cycle), it runs one watcher check then one demo-trader check, exactly
 as the cron did:
   1. exness_watcher.py -- Mon-Fri all day plus the Sat 00:00-05:15
      tail (Prime entries 18:00-24:00, Asia entries 07:00-16:00,
@@ -78,7 +79,7 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.1.9-homedroid"
+VERSION = "1.1.10-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
@@ -795,6 +796,22 @@ def next_quarter_hour(now):
     return nxt
 
 
+# Wake this many seconds AFTER each M15 boundary so the just-closed
+# bar is final in the API response and processes in the same cycle.
+# Waking exactly on the boundary + dropping the latest bar delayed
+# every order +15min after bar close (proven 2026-12-15, 0.74R
+# slippage incident). Digest/recap/alive windows are minute-wide, so
+# +45s still lands inside every window (08:00:45 digest, 00:15:45 /
+# 16:15:45 recaps).
+LOOP_OFFSET_SECONDS = 45
+
+
+def next_wake_time(now):
+    """Next loop wake: M15 boundary + LOOP_OFFSET_SECONDS."""
+    return (next_quarter_hour(now - timedelta(seconds=LOOP_OFFSET_SECONDS))
+            + timedelta(seconds=LOOP_OFFSET_SECONDS))
+
+
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/health", "/"):
@@ -875,7 +892,7 @@ def main(argv=None):
         maybe_alive_notes(datetime.now(tz=PP), dry_run=args.dry_run)
         if args.once:
             break
-        nxt = next_quarter_hour(datetime.now(tz=PP))
+        nxt = next_wake_time(datetime.now(tz=PP))
         wait = max((nxt - datetime.now(tz=PP)).total_seconds(), 1)
         log(f"next check at {nxt.isoformat(timespec='seconds')} "
             f"(in {int(wait)}s)")

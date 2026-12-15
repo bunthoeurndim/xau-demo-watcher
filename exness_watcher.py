@@ -547,18 +547,35 @@ def _last_saved_bar_time(path):
         return None
 
 
-def save_candles(bars):
+BAR_MINUTES = 15
+
+
+def closed_bars(bars, now=None):
+    """Bars whose M15 interval has fully ended by `now`
+    (bar start + 15min <= now). Timestamp-based, NOT "drop the
+    latest bar": the old bars[:-1] convention excluded the
+    just-closed bar at every boundary fetch and delayed entries a
+    full cycle (+15min after close, proven 2026-12-15). A forming
+    bar (close time still in the future) is still excluded, so a
+    partial latest bar is never processed early. now=None keeps
+    the legacy drop-latest behaviour for callers without a clock."""
+    if now is None:
+        return bars[:-1]
+    return [b for b in bars
+            if b["time"] + timedelta(minutes=BAR_MINUTES) <= now]
+
+def save_candles(bars, now=None):
     """Append new CLOSED bars to the live candles dataset. Only bars
     newer than the last saved bar time are appended, so overlapping
     fetches never duplicate. The last fetched bar is still forming,
     so it is NOT saved here -- it is appended on the next run, once
-    closed, with its final values (same convention as advance_state's
-    `closed = ind_bars[:-1]`). Returns the number of bars appended
+    closed, with its final values (timestamp-based closed_bars():
+    bar start + 15min <= now). Returns the number of bars appended
     (0 when there is nothing new or on any failure)."""
     try:
         if not bars:
             return 0
-        closed = bars[:-1]  # last bar is still forming
+        closed = closed_bars(bars, now)
         if not closed:
             return 0
         p = candles_path()
@@ -1917,7 +1934,7 @@ def advance_state(ind_bars, state, now, chat_id, dry_run,
     or active trade at bar start cannot claim that bar -- the
     original single-strategy behavior, preserved per strategy)."""
     normalize_state(state)
-    closed = ind_bars[:-1]  # latest bar is still forming; only closed count
+    closed = closed_bars(ind_bars, now)  # timestamp-closed only
     if not closed:
         print("no closed bars", file=sys.stderr)
         return state, 0
@@ -2061,7 +2078,7 @@ def main(argv=None):
         # down, feed error -- the daemon logs it and keeps running.
         print(f"watcher: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
-    save_candles(bars)  # passive: append new closed bars to the dataset
+    save_candles(bars, now=now)  # passive: append new closed bars
     ind = compute_indicators(bars)
     state = load_state()
     advance_state(ind, state, now, args.chat_id, args.dry_run)
