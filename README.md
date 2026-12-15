@@ -72,10 +72,11 @@ line (the lock is never the position stop — chart-img 422s that);
 exit = original position box + EXIT order line, green/red by R
 sign. Blocked/expired/outside-session stay text-only. Reporting
 charts: the session recap (Asia 16:15–18:00, Prime 00:15–02:00)
-and morning digest (Tue–Sat 08:00) each follow their text with a
-chart of the session's/day's closed+open trades as position boxes,
-max 3 (free-plan studies+drawings limit; recap first 3 with
-"+N more in text", digest most recent 3), plain chart when quiet.
+and morning digest (Tue–Sat 08:00) each follow their text with
+charts of ALL that day's Asia+Prime closed+open trades as position
+boxes, chunked 3 per photo (free-plan studies+drawings limit;
+"part 1/2" captions) so no trade is dropped, plain chart when
+quiet (v1.1.9).
 The recap is marked sent on text success — a photo failure never
 blocks or resends it. Invalid drawing levels fall back to a plain
 chart. Visual context only (OANDA feed, not Exness; never a signal
@@ -102,6 +103,7 @@ degrades to `false`/`0`/`null` and never breaks `/health`.
 | `main.py` | Loop daemon: every 15 min (aligned to M15 closes, prime 17:45–00:15 Mon–Fri + Sat 00:00–00:15 tail) runs watcher then trader; Tue–Sat 08:00 runs the morning digest; serves `/health` on `$PORT` (default 3000). |
 | `exness_watcher.py` | v13 state machine, stdlib-only port of the VM watcher (no pandas). |
 | `auto_trader.py` | Demo trader + risk gate, DEMO-guarded. |
+| `ws_events.py` | Server Events WebSocket instant TP/SL alerts (v1.1.9): stdlib RFC 6455 client, DEMO-only, fail-open; dedupe marker `demo_exit_notified` in trader state suppresses the duplicate 15-min paper exit alert. Health: `ws_connected`, `ws_last_event_at`. |
 | `exness_client.py` | Exness API client (Ed25519 signing, GET retry x3, writes never retried). |
 | `telegram.py` | Direct `api.telegram.org/bot<token>/sendMessage` + `sendPhoto` sender. |
 | `risk_gate/check.py` + `risk_gate/gate_config.json` | Pre-trade risk gate ($100 risk, $2 min stop, 1:2 RR, one position, prime hours, max 3/day, $300 daily loss cap). |

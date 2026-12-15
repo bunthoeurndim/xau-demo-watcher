@@ -133,6 +133,23 @@ def trader_log_path():
     return data_dir() / "auto_trades_demo.jsonl"
 
 
+def demo_exit_notified(entry_time, strategy):
+    """True when the Server Events WS listener already sent the
+    instant exit alert for this entry (marker in trader state,
+    written by ws_events.py). The paper exit is still logged;
+    only its duplicate Telegram text/photo is suppressed.
+    Fail-open: any read problem means not notified."""
+    try:
+        with open(data_dir() / "trader_state_demo.json") as f:
+            mark = (json.load(f) or {}).get(
+                "demo_exit_notified") or {}
+        return (str(mark.get("entry_time")) == str(entry_time)
+                and str(mark.get("strategy", "prime"))
+                == str(strategy))
+    except Exception:
+        return False
+
+
 def creds_path():
     return os.environ.get("EXNESS_CREDENTIALS_FILE", "") or None
 
@@ -888,6 +905,20 @@ def trades_drawings(trades, limit=CHART_MAX_DRAWINGS):
     return out
 
 
+def trades_chart_chunks(trades):
+    """ALL drawable trades as position boxes, chunked into
+    free-plan-sized drawing lists (<=3 per photo). Reporting
+    charts send one photo per chunk so no trade is dropped
+    (Master B 2026-12-15). Empty when nothing is drawable."""
+    boxes = []
+    for trade in trades or []:
+        pos = _trade_position(trade)
+        if pos:
+            boxes.append(pos)
+    return [boxes[i:i + CHART_MAX_DRAWINGS]
+            for i in range(0, len(boxes), CHART_MAX_DRAWINGS)]
+
+
 def chart_payload(drawings=None):
     """chart-img v2 payload: 15m OANDA:XAUUSD, dark, NO studies
     (Master B removed the volume indicator 2026-12-14). Drawings
@@ -1383,12 +1414,12 @@ def demo_digest_text(state):
 
 
 
-def demo_digest_chart(state, now=None):
-    """(caption, drawings) for the morning-digest reporting chart:
-    previous day's Prime+Asia trades as position boxes (most
-    recent 3 -- free-plan drawing limit), plain chart when no
-    trades. Same last-session windows as demo_digest_text.
-    Fail-open: any data problem yields a plain chart."""
+def demo_digest_charts(state, now=None):
+    """[(caption, drawings)] for the morning-digest reporting
+    charts: ALL previous day's Prime+Asia trades as position
+    boxes, chunked 3 per photo (free-plan drawing limit) so no
+    trade is dropped; one plain chart when no trades. Same
+    last-session windows as demo_digest_text. Fail-open."""
     try:
         normalize_state(state)
         now = now or now_pp()
@@ -1401,8 +1432,9 @@ def demo_digest_chart(state, now=None):
             "asia": (yesterday + timedelta(hours=4),
                      yesterday + timedelta(hours=21)),
         }
-        events = []
-        net_r = 0.0
+        events, per_tag = [], {}
+        for tag in STRATEGY_ORDER:
+            per_tag[tag] = {"trades": 0, "net_r": 0.0}
         for ev in load_events():
             tag = str(ev.get("strategy", "prime"))
             lo_hi = windows.get(tag)
@@ -1411,8 +1443,6 @@ def demo_digest_chart(state, now=None):
             lo, hi = lo_hi
             if lo <= ev["_t"] < hi:
                 events.append(ev)
-                if ev.get("type") == "exit":
-                    net_r += ev.get("net_R", 0) or 0
         open_trades = []
         for tag in STRATEGY_ORDER:
             active = state["strategies"][tag].get("active")
@@ -1426,22 +1456,41 @@ def demo_digest_chart(state, now=None):
             if lo <= entered < hi:
                 open_trades.append(active)
         trades = chart_trades_from_events(events, open_trades)
-        # Most recent 3 drawable trades, chronological order.
-        drawings = list(reversed(
-            trades_drawings(list(reversed(trades)))))
-        caption = (f"📋 📸 DIGEST {yesterday:%a %b} "
-                   f"{yesterday.day} · 🟢 PRIME + 🟡 ASIA · "
-                   f"trades {len(trades)} · combined net "
-                   f"{net_r:+.2f}R")
-        if len(trades) > len(drawings):
-            caption += (f" · +{len(trades) - len(drawings)} "
-                        f"more in text")
+        for ev in events:
+            if ev.get("type") == "exit":
+                tag = str(ev.get("strategy", "prime"))
+                per_tag[tag]["net_r"] += ev.get("net_R", 0) or 0
+        for trade in trades:
+            tag = str(trade.get("strategy", "prime"))
+            if tag in per_tag:
+                per_tag[tag]["trades"] += 1
+        net_r = sum(v["net_r"] for v in per_tag.values())
+        base = (f"📋 📸 DIGEST {yesterday:%a %b} {yesterday.day} · "
+                f"🟢 PRIME {per_tag['prime']['trades']} trades "
+                f"{per_tag['prime']['net_r']:+.2f}R + "
+                f"🟡 ASIA {per_tag['asia']['trades']} trades "
+                f"{per_tag['asia']['net_r']:+.2f}R · "
+                f"combined net {net_r:+.2f}R")
         if not trades:
-            caption += " · quiet day"
-        caption += " · OANDA:XAUUSD 15m"
-        return caption, drawings
+            return [(base + " · quiet day · OANDA:XAUUSD 15m", [])]
+        chunks = trades_chart_chunks(trades)
+        if not chunks:
+            return [(base + " · OANDA:XAUUSD 15m", [])]
+        out = []
+        for i, drawings in enumerate(chunks):
+            part = (f" · part {i + 1}/{len(chunks)}"
+                    if len(chunks) > 1 else "")
+            out.append((base + part + " · OANDA:XAUUSD 15m",
+                        drawings))
+        return out
     except Exception:
-        return ("📋 📸 DIGEST · OANDA:XAUUSD 15m", [])
+        return [("📋 📸 DIGEST · OANDA:XAUUSD 15m", [])]
+
+
+def demo_digest_chart(state, now=None):
+    """First digest chart (compat wrapper)."""
+    return demo_digest_charts(state, now=now)[0]
+
 
 def _alert(strat, text, bar_time, chat_id, dry_run, now):
     """Strategy-tagged alert; body/structure unchanged from 885d668."""
@@ -1582,7 +1631,12 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
             f"entry was ${a['entry']:,.2f}\n"
             f"Result: {net_r:+.2f}R ({pnl:+d}$) · "
             f"{a['bars_held']} candles held.")
-    if _alert(strat, text, t, chat_id, dry_run, now):
+    if demo_exit_notified(a["entry_time"], tag):
+        # WS instant alert already covered this exit; paper exit
+        # below is still logged, no duplicate text/photo.
+        print(f"[exit {tag} {outcome}] instant WS alert already "
+              f"sent; paper record only")
+    elif _alert(strat, text, t, chat_id, dry_run, now):
         maybe_chart_snapshot(
             strat, "EXIT", side,
             f"{outcome} {net_r:+.2f}R", t, chat_id, dry_run, now,
@@ -1979,9 +2033,10 @@ def main(argv=None):
         state = load_state()
         if send_alert(demo_digest_text(state), args.chat_id,
                       args.dry_run):
-            caption, drawings = demo_digest_chart(state, now=now)
-            maybe_chart_photo(caption, drawings, args.chat_id,
-                              args.dry_run, now)
+            for caption, drawings in demo_digest_charts(
+                    state, now=now):
+                maybe_chart_photo(caption, drawings, args.chat_id,
+                                  args.dry_run, now)
         return 0
 
     if not args.force:

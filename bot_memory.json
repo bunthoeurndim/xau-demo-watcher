@@ -1,78 +1,79 @@
 {
-  "filters_tested": [
-    {
-      "backtest": "v14-A",
-      "name": "FVG/OB confluence at retest",
-      "note": "quality up, frequency halved, fails in-sample",
-      "verdict": "rejected"
-    },
-    {
-      "backtest": "v14-B",
-      "name": "displacement >2.0x ATR",
-      "note": "12 trades in 6 months",
-      "verdict": "rejected"
-    },
-    {
-      "backtest": "v14-C",
-      "name": "FVG/OB + displacement",
-      "note": "8 trades in 6 months",
-      "verdict": "rejected"
-    },
-    {
-      "backtest": "v14-D",
-      "name": "CHoCH veto",
-      "note": "no-op, single-trade effect",
-      "verdict": "rejected"
-    }
-  ],
-  "lessons": [
-    "FVG/OB confluence at retest raises per-trade quality (win 57%, PF 2.60) but halves frequency (61 vs 118 trades) and fails in-sample on total R \u2014 REJECTED as a filter (v14-A).",
-    "Displacement over 2.0x ATR on the breakout bar is far too strict \u2014 only 12 trades in 6 months \u2014 REJECTED (v14-B).",
-    "CHoCH veto during the retest window fired 8 times in 6 months and changed one trade \u2014 a no-op \u2014 REJECTED (v14-D).",
-    "The dollar-bias filter keeps the edge (v13 +44.7R vs +21.6R without it). Do NOT drop it.",
-    "Do NOT loosen the retest window or drop the dollar filter to chase frequency \u2014 both destroy the edge in backtest.",
-    "The 'no trade' problem was operational (sparse VM wakes, catch-up too late), not strategic. The phone's 15-min loop is the fix.",
-    "Asia parallel strategy added 2026-12-11 for more trades (Naomi approved): same rule in 07:00-16:00, separate tracking, shared slot/caps. Its backtest edge is thin out-of-sample (+3.5R) -- judge it only on its own tagged record, never blended into Prime gate stats.",
-    "Asia breakeven+lock experiment from 2026-12-15 (Naomi approved 2026-12-14): Asia stop moves to entry+0.2R after a +2R wick, next bar. Evidence thin (backtest IS margin 0.1R, fails Prime) -- judge only against shadow_exit counterfactuals on identical entries at the review point (20 Asia trades or 2027-01-11); revert if not ahead. Prime never arms. Demo stop is really moved server-side via sltp-order PATCH (v1.1.4); API-close fallback only if the move fails.",
-    "Fill slippage lesson 2026-12-14/15: first live demo order (Prime SHORT paper 3677.90, stop 3689.49, target 3648.93, 0.08 lots, planned risk $92.72) filled at 3669.321 -- 8.58 = 0.74R slippage -- so absolute SL/TP stretched real risk to $161 and shrank RR to ~1.0. Fix v1.1.8 (Master B approved): record fill (snapshot open_price) + slippage for every demo order; new orders with |slippage| > 0.3R are closed immediately (paper record unchanged, no re-entry); smaller slippage > $0.05 re-anchors SL/TP to the fill at planned distances via sltp PATCH + snapshot verify; existing positions reconciled each cycle idempotently (never guard-closed retroactively; Asia lock stop wins, target only). Paper/backtest record stays the comparability baseline -- fill vs paper is reported, not hidden."
-  ],
-  "strategy": {
-    "backtest": "Exness M15 May 16-Nov 16 2026: +51.7R, 118 trades, 48.3% win, PF 1.89, max DD 5.4R.",
-    "live_since": "2026-12-03",
-    "name": "v13",
-    "parallel_asia": {
-      "evidence_caveat": "Asia backtest (v15 session test): +39.6R over 150 trades, but out-of-sample only +3.5R (~breakeven) and max drawdown 12.2R. The edge is unproven and may be regime-dependent. Asia is an experiment that must prove itself on its own record; Prime is unchanged and remains the real-money gate strategy. If Asia does not prove itself, switch it off -- Prime was never touched.",
-      "live_since": "2026-12-11",
-      "name": "asia",
-      "rule": "Identical v13 rule (Donchian-30 breakout, retest within 12 bars, stop 1.0x ATR(14), target 2.5R, max hold 20 bars, $100 risk, USD-bias filter) with entries only in Asia hours 07:00-16:00 Asia/Phnom_Penh, Mon-Fri. Runs parallel to Prime with separate tracking: Prime claims a breakout first whenever its retest window can reach prime; Asia only claims breakouts Prime did not. One shared position slot and combined daily caps (max 3 entries/day, $300 daily loss) across both strategies. Every alert, demo-log and journal event is strategy-tagged (prime/asia); untagged historical events are Prime."
-    },
-    "retest_12_since": "2026-12-10",
-    "retest_window_bars": 12,
-    "rule": "XAUUSD Exness M15. Donchian-30 breakout close; wait up to 12 bars for a pullback touch of the breakout level; enter at that bar's close. Stop 1.0x ATR(14) at the signal bar, target 2.5R, max hold 20 bars. $100 risk/trade. Entries only in prime 18:00-24:00 Asia/Phnom_Penh, Mon-Fri. USD-bias filter: trade only with the dollar trend (EUR/USD daily close vs 10-day MA, prior-day read; longs only when EUR/USD above MA, shorts only when below).",
-    "asia_breakeven_lock_experiment": {
-      "name": "asia_breakeven_lock",
-      "approved": "2026-12-14 (Naomi: 'Run breakeven+lock on Asia only as experiment')",
-      "live_since": "2026-12-15",
-      "rule": "ASIA ONLY. When a closed M15 bar's extreme reaches +2R (long high >= entry+2*stop_dist, short low <= entry-2*stop_dist), breakeven+lock arms: stop moves to entry+0.2R (short entry-0.2R), effective from the NEXT bar. Exit checks use the stop in force at bar start; both-touch bar = stop first; arming evaluated only if no exit that bar. Target stays 2.5R, max hold 20 bars. Exit outcome 'breakeven_lock' (+0.2R gross minus cost). Prime NEVER arms -- Prime exit rule unchanged. After a breakeven_lock exit, the trade is shadow-tracked under the old fixed exit (original stop, 2.5R target, 20-bar timeout) and a 'shadow_exit' event is logged to demo log + journal; shadow never affects slot/caps/alerts and is never counted as a trade. Demo stop movement WIRED 2026-12-14 (watcher v1.1.4, Naomi approved): when the lock arms, the trader PATCHes the attached 'sltp' order to move the demo stop to the lock price server-side (both stop_loss_price+take_profit_price sent, TP preserved from snapshot; endpoint verified live on demo 2026-12-14), verifies via snapshot, logs be_stop_moved/be_stop_move_failed. On failure the fallback remains API close on the paper breakeven_lock exit. Prime positions are never modified.",
-      "evidence_caveat": "Backtest V3 (2026-12-14, files/backtest_breakeven.py): Asia +45.7R vs +39.6R baseline, passes both halves but in-sample margin is only 0.1R; the same rule FAILS on Prime. One pass in 12 variant x strategy tests -- cherry-picking risk. This is an experiment, not a proven improvement. Close-confirmed breakeven and partial profit were also tested and rejected; trail-after-+2R was regime-dependent.",
-      "review_rule": "After 20 Asia closed trades under the experiment or 2027-01-11, whichever comes first: compare Asia net R vs shadow baseline net R on the SAME entries (breakeven_lock exits vs their shadow_exit counterfactuals; target/timeout/stop exits are identical under both). Keep breakeven+lock only if Asia is ahead of shadow; otherwise revert Asia to the fixed 2.5R exit. Prime untouched either way."
-    },
-    "chart_snapshots": {
-      "approved": "2026-12-14 (Master B: wire chart-img with Telegram on the phone bot to save tokens)",
-      "rule": "After a setup (BREAKOUT) or entry text alert is actually sent (stale-suppressed alerts get none), the phone watcher fetches a 15m OANDA:XAUUSD chart PNG from chart-img and sends it as a Telegram photo with strategy-tagged caption (side, waiting/entry price, candle time). Visual context only -- OANDA feed, not Exness; never a signal input. Phone-side so no VM agent wake-up is spent. Fail-open: missing key, daily cap, fetch/send failure never affect alerts or trading. Key from env CHART_IMG_API_KEY or $DATA_DIR/.chart_img_key (deployment env frozen at creation, file is the expected route; Master B supplies it). Phone cap 20/day of free plan 50 (counter $DATA_DIR/chart_snapshots.json), leaving headroom for on-demand VM charts. Live from watcher v1.1.5 once the key file is in place. Health visibility from watcher v1.1.6 (Master B approved 2026-12-14): /health reports chart_key_present (bool, never the key), chart_snapshots_today, chart_snapshots_cap (20), chart_last_snapshot_at (last successful fetch, persisted in the counter file). Fail-open: corrupt/missing counter or key reads degrade to false/0/null and never break health. Event drawings from watcher v1.1.7 (Master B approved full plan 2026-12-14, NO volume indicator anywhere): setup photo draws bold blue WAITING line + dotted red stop / green target previews; progress (candle 6) photo draws the waiting line; entry photo draws the Long/Short Position box (real entry/stop/target, start at breakout candle); Asia BE-lock photo draws the original position box + orange LOCK order line at be_stop (lock is never the position stopPrice -- API 422); exit photo draws the original position box + EXIT order line at exit price, green/red by R sign. Blocked/expired/outside-session stay text-only. Reporting charts: session recap (Asia 16:15-18:00, Prime 00:15-02:00) and morning digest (Tue-Sat 08:00) each follow their text with a chart of the session's/day's closed+open trades as position boxes, max 3 (free-plan studies+drawings limit; recap first 3 + '+N more in text', digest most recent 3), plain chart when quiet. Recap is marked sent on text success; photo failure never blocks/resends it. Invalid drawing levels fall back to a plain chart. Cap/counter/health unchanged (20/day phone).",
-      "health_visibility_since": "2026-12-14 (watcher v1.1.6)",
-      "event_drawings_since": "2026-12-14 (watcher v1.1.7)"
-    }
+ "filters_tested": [
+  {
+   "backtest": "v14-A",
+   "name": "FVG/OB confluence at retest",
+   "note": "quality up, frequency halved, fails in-sample",
+   "verdict": "rejected"
   },
-  "updated": "2026-12-15",
-  "version": "1.1.7",
-  "watch_notes": [
-    "Watch for weak retests that reverse immediately \u2014 both live stop-outs (Dec 9, Dec 10) were retests that touched the level then reversed.",
-    "Record whether the retest bar touches an unmitigated FVG or order block \u2014 that is the context that may predict the outcome.",
-    "A breakout bar with a large body (high displacement vs ATR) is an aggressive breakout; most Donchian breakouts are small closes just through the level.",
-    "Do not change the entry rule from this file \u2014 a rule change needs a backtest beating the baseline on both halves plus Naomi's go-ahead.",
-    "Watch Asia separately: setups/entries/exits/blocks are tagged strategy=asia in the log and journal. Compare Asia live expectancy/PF/drawdown against its weak out-of-sample backtest before trusting it; Prime stats must stay uncontaminated.",
-    "Session recaps send after EVERY session per strategy since 2026-12-12 (Naomi approved), replacing the quiet-only end-of-session notes: Prime recap 00:15-02:00 after a Mon-Fri evening, Asia recap 16:15-18:00 Mon-Fri, tagged, with setup/trade/block/expired counts and session net; quiet sessions keep the bars-processed alive proof. Recap counting windows: Prime [15:00, 24:00), Asia [04:00, 16:00); exits after the window belong to no recap (exit alert only).",
-    "Asia experiment watch: 'be_armed' and 'shadow_exit' events in log/journal are NOT trades -- never count them in setups/trades/net. The experiment verdict is Asia net R vs shadow net R on the same entries."
-  ]
+  {
+   "backtest": "v14-B",
+   "name": "displacement >2.0x ATR",
+   "note": "12 trades in 6 months",
+   "verdict": "rejected"
+  },
+  {
+   "backtest": "v14-C",
+   "name": "FVG/OB + displacement",
+   "note": "8 trades in 6 months",
+   "verdict": "rejected"
+  },
+  {
+   "backtest": "v14-D",
+   "name": "CHoCH veto",
+   "note": "no-op, single-trade effect",
+   "verdict": "rejected"
+  }
+ ],
+ "lessons": [
+  "FVG/OB confluence at retest raises per-trade quality (win 57%, PF 2.60) but halves frequency (61 vs 118 trades) and fails in-sample on total R \u2014 REJECTED as a filter (v14-A).",
+  "Displacement over 2.0x ATR on the breakout bar is far too strict \u2014 only 12 trades in 6 months \u2014 REJECTED (v14-B).",
+  "CHoCH veto during the retest window fired 8 times in 6 months and changed one trade \u2014 a no-op \u2014 REJECTED (v14-D).",
+  "The dollar-bias filter keeps the edge (v13 +44.7R vs +21.6R without it). Do NOT drop it.",
+  "Do NOT loosen the retest window or drop the dollar filter to chase frequency \u2014 both destroy the edge in backtest.",
+  "The 'no trade' problem was operational (sparse VM wakes, catch-up too late), not strategic. The phone's 15-min loop is the fix.",
+  "Asia parallel strategy added 2026-12-11 for more trades (Naomi approved): same rule in 07:00-16:00, separate tracking, shared slot/caps. Its backtest edge is thin out-of-sample (+3.5R) -- judge it only on its own tagged record, never blended into Prime gate stats.",
+  "Asia breakeven+lock experiment from 2026-12-15 (Naomi approved 2026-12-14): Asia stop moves to entry+0.2R after a +2R wick, next bar. Evidence thin (backtest IS margin 0.1R, fails Prime) -- judge only against shadow_exit counterfactuals on identical entries at the review point (20 Asia trades or 2027-01-11); revert if not ahead. Prime never arms. Demo stop is really moved server-side via sltp-order PATCH (v1.1.4); API-close fallback only if the move fails.",
+  "Fill slippage lesson 2026-12-14/15: first live demo order (Prime SHORT paper 3677.90, stop 3689.49, target 3648.93, 0.08 lots, planned risk $92.72) filled at 3669.321 -- 8.58 = 0.74R slippage -- so absolute SL/TP stretched real risk to $161 and shrank RR to ~1.0. Fix v1.1.8 (Master B approved): record fill (snapshot open_price) + slippage for every demo order; new orders with |slippage| > 0.3R are closed immediately (paper record unchanged, no re-entry); smaller slippage > $0.05 re-anchors SL/TP to the fill at planned distances via sltp PATCH + snapshot verify; existing positions reconciled each cycle idempotently (never guard-closed retroactively; Asia lock stop wins, target only). Paper/backtest record stays the comparability baseline -- fill vs paper is reported, not hidden.",
+  "Instant TP/SL alerts + all-trades reporting (2026-12-15, Master B approved, watcher v1.1.9): daemon holds a signed Server Events WebSocket (transactions) to the DEMO account only, stdlib RFC6455 client (no websocket-client on phone); a tracked-position close sends Telegram exit alert + chart within seconds and records demo_exit_notified in trader state so the 15-min paper exit is logged without a duplicate alert/photo. WS down = fail-open, candle check remains backup; health shows ws_connected/ws_last_event_at. Recap and digest charts now include ALL that day's Asia+Prime trades, chunked 3 position boxes per photo (part 1/2...) instead of dropping trades beyond 3."
+ ],
+ "strategy": {
+  "backtest": "Exness M15 May 16-Nov 16 2026: +51.7R, 118 trades, 48.3% win, PF 1.89, max DD 5.4R.",
+  "live_since": "2026-12-03",
+  "name": "v13",
+  "parallel_asia": {
+   "evidence_caveat": "Asia backtest (v15 session test): +39.6R over 150 trades, but out-of-sample only +3.5R (~breakeven) and max drawdown 12.2R. The edge is unproven and may be regime-dependent. Asia is an experiment that must prove itself on its own record; Prime is unchanged and remains the real-money gate strategy. If Asia does not prove itself, switch it off -- Prime was never touched.",
+   "live_since": "2026-12-11",
+   "name": "asia",
+   "rule": "Identical v13 rule (Donchian-30 breakout, retest within 12 bars, stop 1.0x ATR(14), target 2.5R, max hold 20 bars, $100 risk, USD-bias filter) with entries only in Asia hours 07:00-16:00 Asia/Phnom_Penh, Mon-Fri. Runs parallel to Prime with separate tracking: Prime claims a breakout first whenever its retest window can reach prime; Asia only claims breakouts Prime did not. One shared position slot and combined daily caps (max 3 entries/day, $300 daily loss) across both strategies. Every alert, demo-log and journal event is strategy-tagged (prime/asia); untagged historical events are Prime."
+  },
+  "retest_12_since": "2026-12-10",
+  "retest_window_bars": 12,
+  "rule": "XAUUSD Exness M15. Donchian-30 breakout close; wait up to 12 bars for a pullback touch of the breakout level; enter at that bar's close. Stop 1.0x ATR(14) at the signal bar, target 2.5R, max hold 20 bars. $100 risk/trade. Entries only in prime 18:00-24:00 Asia/Phnom_Penh, Mon-Fri. USD-bias filter: trade only with the dollar trend (EUR/USD daily close vs 10-day MA, prior-day read; longs only when EUR/USD above MA, shorts only when below).",
+  "asia_breakeven_lock_experiment": {
+   "name": "asia_breakeven_lock",
+   "approved": "2026-12-14 (Naomi: 'Run breakeven+lock on Asia only as experiment')",
+   "live_since": "2026-12-15",
+   "rule": "ASIA ONLY. When a closed M15 bar's extreme reaches +2R (long high >= entry+2*stop_dist, short low <= entry-2*stop_dist), breakeven+lock arms: stop moves to entry+0.2R (short entry-0.2R), effective from the NEXT bar. Exit checks use the stop in force at bar start; both-touch bar = stop first; arming evaluated only if no exit that bar. Target stays 2.5R, max hold 20 bars. Exit outcome 'breakeven_lock' (+0.2R gross minus cost). Prime NEVER arms -- Prime exit rule unchanged. After a breakeven_lock exit, the trade is shadow-tracked under the old fixed exit (original stop, 2.5R target, 20-bar timeout) and a 'shadow_exit' event is logged to demo log + journal; shadow never affects slot/caps/alerts and is never counted as a trade. Demo stop movement WIRED 2026-12-14 (watcher v1.1.4, Naomi approved): when the lock arms, the trader PATCHes the attached 'sltp' order to move the demo stop to the lock price server-side (both stop_loss_price+take_profit_price sent, TP preserved from snapshot; endpoint verified live on demo 2026-12-14), verifies via snapshot, logs be_stop_moved/be_stop_move_failed. On failure the fallback remains API close on the paper breakeven_lock exit. Prime positions are never modified.",
+   "evidence_caveat": "Backtest V3 (2026-12-14, files/backtest_breakeven.py): Asia +45.7R vs +39.6R baseline, passes both halves but in-sample margin is only 0.1R; the same rule FAILS on Prime. One pass in 12 variant x strategy tests -- cherry-picking risk. This is an experiment, not a proven improvement. Close-confirmed breakeven and partial profit were also tested and rejected; trail-after-+2R was regime-dependent.",
+   "review_rule": "After 20 Asia closed trades under the experiment or 2027-01-11, whichever comes first: compare Asia net R vs shadow baseline net R on the SAME entries (breakeven_lock exits vs their shadow_exit counterfactuals; target/timeout/stop exits are identical under both). Keep breakeven+lock only if Asia is ahead of shadow; otherwise revert Asia to the fixed 2.5R exit. Prime untouched either way."
+  },
+  "chart_snapshots": {
+   "approved": "2026-12-14 (Master B: wire chart-img with Telegram on the phone bot to save tokens)",
+   "rule": "After a setup (BREAKOUT) or entry text alert is actually sent (stale-suppressed alerts get none), the phone watcher fetches a 15m OANDA:XAUUSD chart PNG from chart-img and sends it as a Telegram photo with strategy-tagged caption (side, waiting/entry price, candle time). Visual context only -- OANDA feed, not Exness; never a signal input. Phone-side so no VM agent wake-up is spent. Fail-open: missing key, daily cap, fetch/send failure never affect alerts or trading. Key from env CHART_IMG_API_KEY or $DATA_DIR/.chart_img_key (deployment env frozen at creation, file is the expected route; Master B supplies it). Phone cap 20/day of free plan 50 (counter $DATA_DIR/chart_snapshots.json), leaving headroom for on-demand VM charts. Live from watcher v1.1.5 once the key file is in place. Health visibility from watcher v1.1.6 (Master B approved 2026-12-14): /health reports chart_key_present (bool, never the key), chart_snapshots_today, chart_snapshots_cap (20), chart_last_snapshot_at (last successful fetch, persisted in the counter file). Fail-open: corrupt/missing counter or key reads degrade to false/0/null and never break health. Event drawings from watcher v1.1.7 (Master B approved full plan 2026-12-14, NO volume indicator anywhere): setup photo draws bold blue WAITING line + dotted red stop / green target previews; progress (candle 6) photo draws the waiting line; entry photo draws the Long/Short Position box (real entry/stop/target, start at breakout candle); Asia BE-lock photo draws the original position box + orange LOCK order line at be_stop (lock is never the position stopPrice -- API 422); exit photo draws the original position box + EXIT order line at exit price, green/red by R sign. Blocked/expired/outside-session stay text-only. Reporting charts: session recap (Asia 16:15-18:00, Prime 00:15-02:00) and morning digest (Tue-Sat 08:00) each follow their text with a chart of the session's/day's closed+open trades as position boxes, max 3 (free-plan studies+drawings limit; recap first 3 + '+N more in text', digest most recent 3), plain chart when quiet. Recap is marked sent on text success; photo failure never blocks/resends it. Invalid drawing levels fall back to a plain chart. Cap/counter/health unchanged (20/day phone).",
+   "health_visibility_since": "2026-12-14 (watcher v1.1.6)",
+   "event_drawings_since": "2026-12-14 (watcher v1.1.7)"
+  }
+ },
+ "updated": "2026-12-15",
+ "version": "1.1.8",
+ "watch_notes": [
+  "Watch for weak retests that reverse immediately \u2014 both live stop-outs (Dec 9, Dec 10) were retests that touched the level then reversed.",
+  "Record whether the retest bar touches an unmitigated FVG or order block \u2014 that is the context that may predict the outcome.",
+  "A breakout bar with a large body (high displacement vs ATR) is an aggressive breakout; most Donchian breakouts are small closes just through the level.",
+  "Do not change the entry rule from this file \u2014 a rule change needs a backtest beating the baseline on both halves plus Naomi's go-ahead.",
+  "Watch Asia separately: setups/entries/exits/blocks are tagged strategy=asia in the log and journal. Compare Asia live expectancy/PF/drawdown against its weak out-of-sample backtest before trusting it; Prime stats must stay uncontaminated.",
+  "Session recaps send after EVERY session per strategy since 2026-12-12 (Naomi approved), replacing the quiet-only end-of-session notes: Prime recap 00:15-02:00 after a Mon-Fri evening, Asia recap 16:15-18:00 Mon-Fri, tagged, with setup/trade/block/expired counts and session net; quiet sessions keep the bars-processed alive proof. Recap counting windows: Prime [15:00, 24:00), Asia [04:00, 16:00); exits after the window belong to no recap (exit alert only).",
+  "Asia experiment watch: 'be_armed' and 'shadow_exit' events in log/journal are NOT trades -- never count them in setups/trades/net. The experiment verdict is Asia net R vs shadow net R on the same entries."
+ ]
 }

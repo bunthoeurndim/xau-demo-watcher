@@ -20,8 +20,10 @@ Health endpoint: GET /health on $PORT (default 3000) returns JSON
 {status, last_run, last_successful_run, last_bar, pending, active,
 strategies, state_version, state_updated_at, digest_date, mode,
 version, error, runs, chart_key_present, chart_snapshots_today,
-chart_snapshots_cap, chart_last_snapshot_at}. The chart fields show
-snapshot utilization only (key presence, never the key value). The
+chart_snapshots_cap, chart_last_snapshot_at, ws_connected,
+ws_last_event_at}. The chart fields show snapshot utilization only
+(key presence, never the key value); the ws fields show the Server
+Events instant-exit listener state. The
 VM fallback
 watchdog (watchdog.py) polls this endpoint: if there is no successful
 run in >30 min during prime hours, the phone is stale and the VM
@@ -76,7 +78,7 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.1.8-homedroid"
+VERSION = "1.1.9-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
@@ -89,7 +91,8 @@ STATUS = {"status": "starting", "last_run": None,
           "chart_key_present": False,
           "chart_snapshots_today": 0,
           "chart_snapshots_cap": watcher.CHART_DAILY_CAP,
-          "chart_last_snapshot_at": None}
+          "chart_last_snapshot_at": None,
+          "ws_connected": False, "ws_last_event_at": None}
 
 
 def log(msg):
@@ -101,6 +104,11 @@ def read_state_for_health():
     # Chart-snapshot visibility first, in its own fail-open path:
     # a missing/corrupt demo_state must not hide it, and a chart
     # read failure must never break /health (watchdog polls it).
+    try:
+        import ws_events as _ws
+        STATUS.update(_ws.WS_STATUS)
+    except Exception:
+        pass
     try:
         STATUS.update(watcher.chart_health())
     except Exception:
@@ -603,34 +611,74 @@ def session_recap_text(tag, session_date):
 
 
 
-def session_recap_chart(tag, session_date):
-    """(caption, drawings) for the session-recap reporting chart:
-    the session's closed+open trades as position boxes (first 3 --
-    free-plan drawing limit), plain chart on a quiet session.
-    Fail-open: any data problem yields a plain chart."""
+def _day_trades(session_date):
+    """(events, open_trades) for BOTH strategies on this calendar
+    day: each strategy's session window (Asia 04:00-16:00, Prime
+    15:00-24:00), so the recap chart shows the whole day, not
+    only the recapped session (Master B 2026-12-15)."""
+    events, open_trades = [], []
+    for tag in watcher.STRATEGY_ORDER:
+        events.extend(_session_events(tag, session_date))
+        open_trade = _open_trade(tag, session_date)
+        if open_trade:
+            open_trades.append(open_trade)
+    return events, open_trades
+
+
+def session_recap_charts(tag, session_date):
+    """[(caption, drawings)] for the session-recap reporting
+    charts: ALL that day's Asia+Prime closed+open trades as
+    position boxes, chunked 3 per photo (free-plan limit) so no
+    trade is dropped; one plain chart on a quiet day. Caption
+    carries per-strategy counts/net. Fail-open."""
     label = "🟢 PRIME" if tag == "prime" else "🟡 ASIA"
     try:
-        events = _session_events(tag, session_date)
-        setups = [e for e in events if e.get("type") == "setup"]
-        exits = [e for e in events if e.get("type") == "exit"]
-        net_r = sum(e.get("net_R", 0) or 0 for e in exits)
-        open_trade = _open_trade(tag, session_date)
+        events, open_trades = _day_trades(session_date)
         trades = watcher.chart_trades_from_events(
-            events, [open_trade] if open_trade else [])
-        drawings = watcher.trades_drawings(trades)
-        caption = (f"{label} · 📸 RECAP {session_date:%a %b} "
-                   f"{session_date.day} · setups {len(setups)} · "
-                   f"trades {len(trades)} · net {net_r:+.2f}R")
-        if len(trades) > len(drawings):
-            caption += (f" · +{len(trades) - len(drawings)} "
-                        f"more in text")
+            events, open_trades)
+        per_tag = {t: {"trades": 0, "net_r": 0.0, "setups": 0}
+                   for t in watcher.STRATEGY_ORDER}
+        for ev in events:
+            t = str(ev.get("strategy", "prime"))
+            if t not in per_tag:
+                continue
+            if ev.get("type") == "setup":
+                per_tag[t]["setups"] += 1
+            elif ev.get("type") == "exit":
+                per_tag[t]["net_r"] += ev.get("net_R", 0) or 0
+        for trade in trades:
+            t = str(trade.get("strategy", "prime"))
+            if t in per_tag:
+                per_tag[t]["trades"] += 1
+        net_r = sum(v["net_r"] for v in per_tag.values())
+        base = (f"{label} · 📸 RECAP {session_date:%a %b} "
+                f"{session_date.day} · "
+                f"🟡 ASIA {per_tag['asia']['trades']} trades "
+                f"{per_tag['asia']['net_r']:+.2f}R + "
+                f"🟢 PRIME {per_tag['prime']['trades']} trades "
+                f"{per_tag['prime']['net_r']:+.2f}R · "
+                f"day net {net_r:+.2f}R")
         if not trades:
-            caption += " · quiet session"
-        caption += " · OANDA:XAUUSD 15m"
-        return caption, drawings
+            return [(base + " · quiet day · OANDA:XAUUSD 15m", [])]
+        chunks = watcher.trades_chart_chunks(trades)
+        if not chunks:
+            return [(base + " · OANDA:XAUUSD 15m", [])]
+        out = []
+        for i, drawings in enumerate(chunks):
+            part = (f" · part {i + 1}/{len(chunks)}"
+                    if len(chunks) > 1 else "")
+            out.append((base + part + " · OANDA:XAUUSD 15m",
+                        drawings))
+        return out
     except Exception:
-        return (f"{label} · 📸 RECAP {session_date:%a %b} "
-                f"{session_date.day} · OANDA:XAUUSD 15m", [])
+        return [(f"{label} · 📸 RECAP {session_date:%a %b} "
+                 f"{session_date.day} · OANDA:XAUUSD 15m", [])]
+
+
+def session_recap_chart(tag, session_date):
+    """First recap chart (compat wrapper)."""
+    return session_recap_charts(tag, session_date)[0]
+
 
 def maybe_alive_notes(now, dry_run=False, send_fn=None,
                       photo_fn=None):
@@ -706,10 +754,10 @@ def maybe_alive_notes(now, dry_run=False, send_fn=None,
                 log(f"session recap sent: {text}")
                 sent_texts.append(text)
                 try:
-                    caption, drawings = session_recap_chart(
-                        tag, session_date)
-                    photo(caption, drawings, chat_id, dry_run,
-                          now)
+                    for caption, drawings in session_recap_charts(
+                            tag, session_date):
+                        photo(caption, drawings, chat_id, dry_run,
+                              now)
                 except Exception as e:
                     log("session recap chart failed (non-fatal): "
                         f"{type(e).__name__}")
@@ -797,6 +845,21 @@ def main(argv=None):
     read_state_for_health()
     STATUS["status"] = "ok"
 
+    # Server Events WS instant TP/SL alerts (2026-12-15): daemon
+    # thread, live mode only; fail-open, 15-min check is backup.
+    ws_listener = None
+    if not args.dry_run and not args.once:
+        try:
+            import ws_events
+            ws_listener = ws_events.EventsListener(
+                os.environ.get("TELEGRAM_CHAT_ID", "7989720061"),
+                status=STATUS)
+            ws_listener.start()
+            log("ws events listener started (instant TP/SL alerts)")
+        except Exception as e:
+            log(f"ws listener failed to start (non-fatal): "
+                f"{type(e).__name__}: {e}")
+
     stop = threading.Event()
 
     def _sig(*_a):
@@ -818,6 +881,8 @@ def main(argv=None):
             f"(in {int(wait)}s)")
         if stop.wait(timeout=wait):
             break
+    if ws_listener is not None:
+        ws_listener.stop.set()
     log("shutting down")
     return 0
 

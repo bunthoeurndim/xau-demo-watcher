@@ -384,7 +384,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.7")
+        self.assertEqual(m.get("version"), "1.1.8")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -497,7 +497,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.7", text)
+        self.assertIn("brain v1.1.8", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -2760,7 +2760,7 @@ class TestChartSnapshots(unittest.TestCase):
                 "target": 3613.0 + i, "lots": 0.2})
         return events
 
-    def test_recap_chart_max3_and_photo_failure_marks_sent(self):
+    def test_recap_chart_all_trades_chunked_and_photo_failure(self):
         from datetime import date
         (Path(self.tmp.name) / "demo_state.json").write_text(
             json.dumps({"last_bar": "2026-12-08 00:15:00+07:00",
@@ -2769,13 +2769,20 @@ class TestChartSnapshots(unittest.TestCase):
         (Path(self.tmp.name)
          / "demo_paper_trades.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in events))
-        caption, drawings = daemon.session_recap_chart(
+        charts = daemon.session_recap_charts(
             "prime", date(2026, 12, 7))
+        # All 4 trades drawn, chunked 3+1, none dropped.
+        self.assertEqual(len(charts), 2)
+        self.assertEqual([len(d) for _, d in charts], [3, 1])
+        caption = charts[0][0]
         self.assertIn("🟢 PRIME · 📸 RECAP Mon Dec 7", caption)
-        self.assertIn("setups 4 · trades 4 · net +4.00R", caption)
-        self.assertIn("+1 more in text", caption)
-        self.assertEqual(len(drawings), 3)
-        self.assertEqual(drawings[0]["input"]["entryPrice"], 3600.5)
+        self.assertIn("🟢 PRIME 4 trades +4.00R", caption)
+        self.assertIn("part 1/2", caption)
+        self.assertIn("part 2/2", charts[1][0])
+        self.assertEqual(charts[0][1][0]["input"]["entryPrice"],
+                         3600.5)
+        self.assertEqual(charts[1][1][0]["input"]["entryPrice"],
+                         3603.5)
         # Photo failure (even raising) never blocks recap marking.
         sent, photos = [], []
 
@@ -2790,7 +2797,7 @@ class TestChartSnapshots(unittest.TestCase):
                 sent.append(t) or True),
             photo_fn=boom)
         self.assertIn("Session recap", text)
-        self.assertEqual(len(photos), 1)
+        self.assertEqual(len(photos), 1)  # first chunk raises
         notes = json.loads((Path(self.tmp.name)
                             / "alive_notes.json").read_text())
         self.assertEqual(notes["prime"]["recap_date"], "2026-12-07")
@@ -2799,10 +2806,10 @@ class TestChartSnapshots(unittest.TestCase):
          / "demo_paper_trades.jsonl").write_text("")
         caption, drawings = daemon.session_recap_chart(
             "asia", date(2026, 12, 7))
-        self.assertIn("quiet session", caption)
+        self.assertIn("quiet day", caption)
         self.assertEqual(drawings, [])
 
-    def test_digest_chart_most_recent3_and_quiet(self):
+    def test_digest_chart_all_trades_chunked_and_quiet(self):
         events = (self._trade_events("2026-12-14", 2, tag="asia",
                                      start_h=9)
                   + self._trade_events("2026-12-14", 2, tag="prime",
@@ -2811,14 +2818,17 @@ class TestChartSnapshots(unittest.TestCase):
          / "demo_paper_trades.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in events))
         now = w.parse_dt("2026-12-15T08:00:00+07:00")
-        caption, drawings = w.demo_digest_chart(w.empty_state(),
-                                                now=now)
+        charts = w.demo_digest_charts(w.empty_state(), now=now)
+        self.assertEqual(len(charts), 2)
+        self.assertEqual([len(d) for _, d in charts], [3, 1])
+        caption = charts[0][0]
         self.assertIn("📸 DIGEST Mon Dec 14", caption)
-        self.assertIn("trades 4 · combined net +4.00R", caption)
-        self.assertIn("+1 more in text", caption)
-        self.assertEqual(len(drawings), 3)
-        # Most recent 3: last drawn is the final Prime trade.
-        self.assertEqual(drawings[-1]["input"]["entryPrice"],
+        self.assertIn("🟢 PRIME 2 trades +2.00R", caption)
+        self.assertIn("🟡 ASIA 2 trades +2.00R", caption)
+        self.assertIn("combined net +4.00R", caption)
+        self.assertIn("part 1/2", caption)
+        # Chronological: last drawn is the final Prime trade.
+        self.assertEqual(charts[1][1][-1]["input"]["entryPrice"],
                          3601.5)
         (Path(self.tmp.name)
          / "demo_paper_trades.jsonl").write_text("")
@@ -2828,15 +2838,15 @@ class TestChartSnapshots(unittest.TestCase):
         self.assertEqual(drawings, [])
 
     def test_digest_sends_photo_after_text(self):
-        orig_text, orig_chart = w.demo_digest_text, w.demo_digest_chart
+        orig_text, orig_chart = w.demo_digest_text, w.demo_digest_charts
         w.demo_digest_text = lambda state: "digest text"
-        w.demo_digest_chart = lambda state, now=None: (
-            "📋 📸 DIGEST test · OANDA:XAUUSD 15m",
-            w.progress_drawings(3601.0))
+        w.demo_digest_charts = lambda state, now=None: [
+            ("📋 📸 DIGEST test · OANDA:XAUUSD 15m",
+             w.progress_drawings(3601.0))]
         try:
             rc = w.main(["--chat-id", "7989720061", "--digest"])
         finally:
-            w.demo_digest_text, w.demo_digest_chart = (
+            w.demo_digest_text, w.demo_digest_charts = (
                 orig_text, orig_chart)
         self.assertEqual(rc, 0)
         self.assertEqual(self.texts, ["digest text"])
@@ -2851,6 +2861,182 @@ class TestChartSnapshots(unittest.TestCase):
         snap = build_snapshot(Path(self.tmp.name))
         self.assertNotIn(self.KEY, json.dumps(snap))
         self.assertNotIn(".chart_img_key", snap["files"])
+
+
+class TestWsEvents(unittest.TestCase):
+    """Server Events WS instant TP/SL alerts (2026-12-15).
+    Mock frames/events only, no network."""
+
+    def setUp(self):
+        import ws_events as ws
+        self.ws = ws
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+        self.texts, self.photos = [], []
+        self.now = w.parse_dt("2026-12-15T19:00:05+07:00")
+        # Paper active Prime SHORT + tracked demo position.
+        state = w.empty_state()
+        state["strategies"]["prime"]["active"] = {
+            "dir": -1, "strategy": "prime", "entry": 3677.9,
+            "stop": 3689.49, "target": 3648.93, "stop_dist": 11.59,
+            "entry_time": "2026-12-14 23:00:00+07:00",
+            "signal_time": "2026-12-14 22:45:00+07:00",
+            "lots": 0.08, "bars_held": 3}
+        (Path(self.tmp.name) / "demo_state.json").write_text(
+            json.dumps(state))
+        self.tstate = {"open_position": {
+            "position_id": "27794269", "strategy": "prime",
+            "entry_time": "2026-12-14 23:00:00+07:00",
+            "side": "SHORT", "dir": -1, "paper_entry": 3677.9,
+            "planned_stop": 3689.49, "planned_target": 3648.93,
+            "lots": 0.08, "fill_price": 3669.321}}
+        (Path(self.tmp.name)
+         / "trader_state_demo.json").write_text(
+            json.dumps(self.tstate))
+
+    def tearDown(self):
+        os.environ.pop("DATA_DIR", None)
+        self.tmp.cleanup()
+
+    def _handle(self, payload):
+        return self.ws.handle_close_event(
+            payload, "7989720061", now=self.now,
+            send_fn=lambda t: self.texts.append(t) or True,
+            photo_fn=lambda c, d, chat, dry, now: (
+                self.photos.append((c, d)) or True))
+
+    def test_frame_codec_masked_and_fragmented(self):
+        frame = self.ws.encode_frame("hello", mask_key=b"\x01\x02\x03\x04")
+        dec = self.ws.FrameDecoder()
+        self.assertEqual(dec.feed(frame[:3]), [])
+        self.assertEqual(dec.feed(frame[3:]), [(1, b"hello")])
+        # Server-style unmasked fragmented text + ping.
+        frag = bytes([0x01, 3]) + b"abc" + bytes([0x80, 2]) + b"de"
+        ping = bytes([0x89, 2]) + b"hi"
+        out = self.ws.FrameDecoder().feed(frag + ping)
+        self.assertEqual(out, [(1, b"abcde"), (9, b"hi")])
+
+    def test_tp_close_alerts_once_with_photo_and_marker(self):
+        payload = {"event_type": "transaction_event",
+                   "status": "success",
+                   "payload": {"deal": {
+                       "position_id": "27794269", "entry": "out",
+                       "price": "3640.351",
+                       "profit": {"amount": "231.76"}},
+                       "position": {"position_id": "27794269",
+                                    "state": "closed",
+                                    "volume": "0"}}}
+        self.assertTrue(self._handle(payload))
+        self.assertEqual(len(self.texts), 1)
+        self.assertIn("🟢 PRIME", self.texts[0])
+        self.assertIn("target hit (TP)", self.texts[0])
+        self.assertIn("3,640.35", self.texts[0])
+        self.assertEqual(len(self.photos), 1)
+        self.assertIn("EXIT SHORT", self.photos[0][0])
+        # Dedupe: same event again sends nothing; watcher sees it.
+        self.assertFalse(self._handle(payload))
+        self.assertEqual(len(self.texts), 1)
+        self.assertTrue(w.demo_exit_notified(
+            "2026-12-14 23:00:00+07:00", "prime"))
+        self.assertFalse(w.demo_exit_notified(
+            "2026-12-14 23:00:00+07:00", "asia"))
+
+    def test_sl_close_outcome_and_unrelated_ignored(self):
+        unrelated = {"event_type": "transaction_event",
+                     "payload": {"deal": {
+                         "position_id": "999", "entry": "out",
+                         "price": "3600"}}}
+        self.assertFalse(self._handle(unrelated))
+        opening = {"event_type": "transaction_event",
+                   "payload": {"deal": {
+                       "position_id": "27794269", "entry": "in",
+                       "price": "3669.321"}}}
+        self.assertFalse(self._handle(opening))
+        self.assertEqual(self.texts, [])
+        sl = {"event_type": "transaction_event",
+              "payload": {"position": {
+                  "position_id": 27794269, "state": "closed",
+                  "close_price": "3680.911"}}}
+        self.assertTrue(self._handle(sl))
+        self.assertIn("stop hit (SL)", self.texts[0])
+
+    def test_snapshot_absent_alerts_present_does_not(self):
+        present = {"event_type": "trading_state_snapshot",
+                   "payload": {"positions": [
+                       {"position_id": "27794269"}]}}
+        self.assertFalse(self._handle(present))
+        absent = {"event_type": "trading_state_snapshot",
+                  "payload": {"positions": []}}
+        self.assertTrue(self._handle(absent))
+        self.assertIn("position closed", self.texts[0])
+
+    def test_listener_reconnect_and_health_status(self):
+        import threading as th
+        status = {"ws_connected": False, "ws_last_event_at": None}
+        stop = th.Event()
+        calls = []
+
+        class FakeConn:
+            def __init__(self, msgs):
+                self.msgs = list(msgs)
+
+            def recv_message(self, timeout=30):
+                if self.msgs:
+                    return self.msgs.pop(0)
+                raise ConnectionError("dropped")
+
+            def close(self):
+                pass
+
+        def connect():
+            calls.append(1)
+            if len(calls) == 1:
+                return FakeConn([json.dumps(
+                    {"event_type": "transaction_event",
+                     "payload": {}})])
+            stop.set()
+            raise ConnectionError("still down")
+
+        listener = self.ws.EventsListener(
+            "7989720061", status=status, connect_fn=connect,
+            stop_event=stop)
+        # Fast backoff for the test.
+        orig_wait = stop.wait
+        stop.wait = lambda timeout=None: orig_wait(0.01) or stop.is_set()
+        listener.run()
+        self.assertGreaterEqual(len(calls), 2)  # reconnected
+        self.assertFalse(status["ws_connected"])
+        self.assertIsNotNone(status["ws_last_event_at"])
+
+    def test_recap_includes_both_strategies(self):
+        from datetime import date
+        events = []
+        for tag, hour in (("asia", 10), ("prime", 19)):
+            entry_t = f"2026-12-14 {hour:02d}:15:00+07:00"
+            events.append({"type": "entry", "strategy": tag,
+                           "time": entry_t, "side": "LONG",
+                           "entry": 3600.5, "stop": 3595.5,
+                           "target": 3613.0, "lots": 0.2})
+            events.append({"type": "exit", "strategy": tag,
+                           "time": f"2026-12-14 {hour:02d}:45:00+07:00",
+                           "side": "LONG", "outcome": "target",
+                           "exit_price": 3613.0, "net_R": 1.0,
+                           "pnl_usd": 100, "entry": 3600.5,
+                           "entry_time": entry_t, "stop": 3595.5,
+                           "target": 3613.0, "lots": 0.2})
+        (Path(self.tmp.name)
+         / "demo_paper_trades.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events))
+        (Path(self.tmp.name) / "demo_state.json").write_text(
+            json.dumps(w.empty_state()))
+        # Prime recap chart must include the Asia trade too.
+        charts = daemon.session_recap_charts(
+            "prime", date(2026, 12, 14))
+        self.assertEqual(len(charts), 1)
+        self.assertEqual(len(charts[0][1]), 2)
+        self.assertIn("🟡 ASIA 1 trades +1.00R", charts[0][0])
+        self.assertIn("🟢 PRIME 1 trades +1.00R", charts[0][0])
+
 
 
 if __name__ == "__main__":
