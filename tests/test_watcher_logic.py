@@ -386,7 +386,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.9")
+        self.assertEqual(m.get("version"), "1.1.10")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -499,7 +499,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.9", text)
+        self.assertIn("brain v1.1.10", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -3126,6 +3126,156 @@ class TestLoopTiming(unittest.TestCase):
         _s, processed = w.advance_state(ind, state, now,
                                         "7989720061", True)
         self.assertEqual(processed, 0)
+
+
+class TestPaperOnlyExitLabelling(unittest.TestCase):
+    """Paper-only exit labelling (2026-12-16, v1.1.11): guard
+    closed demo 20:30:56 (1.63R slippage), paper stop alert 21:45
+    unlabelled read as a late Exness stop. Now PAPER ONLY + demo
+    close time/reason; normal and WS-notified exits unchanged."""
+
+    ENTRY_TIME = "2026-12-16 20:15:00+07:00"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DATA_DIR"] = self.tmp.name
+        os.environ.pop("CHART_IMG_API_KEY", None)
+        w.usd_bias = lambda: (0, None)
+        self.texts = []
+        self._orig_send = w.send_telegram
+        w.send_telegram = lambda text, chat_id=None: (
+            self.texts.append(text) or True)
+
+    def tearDown(self):
+        w.send_telegram = self._orig_send
+        os.environ.pop("DATA_DIR", None)
+        self.tmp.cleanup()
+
+    def _write_tstate(self, tstate):
+        (Path(self.tmp.name)
+         / "trader_state_demo.json").write_text(json.dumps(tstate))
+
+    def _exit_stop(self):
+        # Prime SHORT paper 3640.62/stop 3648.73 (the incident);
+        # 21:30 bar high reaches the stop.
+        slot = {"pending": None, "active": {
+            "dir": -1, "strategy": "prime", "entry": 3640.62,
+            "stop": 3648.73, "target": 3620.35, "stop_dist": 8.11,
+            "entry_time": self.ENTRY_TIME,
+            "signal_time": "2026-12-16 20:00:00+07:00",
+            "lots": 0.12, "bars_held": 4}}
+        row = {"time": w.parse_dt("2026-12-16T21:30:00+07:00"),
+               "open": 3645.0, "high": 3649.0, "low": 3644.0,
+               "close": 3648.0}
+        now = w.parse_dt("2026-12-16T21:45:45+07:00")
+        w._check_exit("prime", w.STRATEGIES["prime"], slot, row,
+                      "7989720061", False, now)
+        self.assertIsNone(slot["active"])
+        logp = Path(self.tmp.name) / "demo_paper_trades.jsonl"
+        return [json.loads(l)
+                for l in logp.read_text().splitlines()]
+
+    def test_slippage_closed_paper_exit_labelled(self):
+        self._write_tstate({"open_position": None,
+                            "demo_closed_early": {
+                                "entry_time": self.ENTRY_TIME,
+                                "strategy": "prime",
+                                "at": "2026-12-16T20:30:56+07:00",
+                                "reason": "slippage_guard",
+                                "slippage_r": 1.6317}})
+        events = self._exit_stop()
+        self.assertEqual(len(self.texts), 1)
+        text = self.texts[0]
+        self.assertIn("EXIT — SHORT closed (PAPER ONLY)", text)
+        self.assertIn("Paper only — demo position already closed "
+                      "20:30:56", text)
+        self.assertIn("slippage guard", text)
+        self.assertIn("1.6317R", text)
+        self.assertIn("not a new Exness close", text)
+        self.assertNotIn("(DEMO)", text)
+        ex = events[-1]
+        self.assertTrue(ex["paper_only"])
+        self.assertEqual(ex["demo_closed_early"]["reason"],
+                         "slippage_guard")
+        self.assertEqual(ex["demo_closed_early"]["at"],
+                         "2026-12-16T20:30:56+07:00")
+
+    def test_normal_exit_unchanged(self):
+        self._write_tstate({"open_position": None})
+        events = self._exit_stop()
+        self.assertEqual(len(self.texts), 1)
+        self.assertIn("EXIT — SHORT closed (DEMO)", self.texts[0])
+        self.assertNotIn("PAPER ONLY", self.texts[0])
+        self.assertNotIn("paper_only", events[-1])
+
+    def test_ws_notified_no_duplicate_log_marked(self):
+        self._write_tstate({"open_position": None,
+                            "demo_exit_notified": {
+                                "entry_time": self.ENTRY_TIME,
+                                "strategy": "prime",
+                                "outcome": "stop",
+                                "at": "2026-12-16T21:32:10+07:00",
+                                "via": "transaction_event"}})
+        events = self._exit_stop()
+        self.assertEqual(self.texts, [])  # instant alert covered it
+        ex = events[-1]
+        self.assertEqual(ex["demo_exit_notified"]["outcome"], "stop")
+        self.assertNotIn("paper_only", ex)
+
+    def test_trader_guard_retry_sets_marker(self):
+        import auto_trader as at
+        open_pos = {"position_id": "28453148", "strategy": "prime",
+                    "entry_time": self.ENTRY_TIME, "side": "SHORT",
+                    "fill_price": 3627.387, "slippage": -13.233,
+                    "slippage_r": 1.6317,
+                    "slippage_guard_close": True}
+        active = {"dir": -1, "entry": 3640.62, "stop": 3648.73,
+                  "target": 3620.35, "entry_time": self.ENTRY_TIME}
+
+        class Fake:
+            def close_position(self, pid, idempotency_key=None):
+                return 202, {"ok": 1}
+
+        logs, notes = [], []
+        changed = at.handle_fill_reconciliation(
+            Fake(), open_pos, active, True, logs.append,
+            notes.append)
+        self.assertTrue(changed)
+        self.assertTrue(open_pos["slippage_closed"])
+        mark = open_pos["demo_closed_early"]
+        self.assertEqual(mark["reason"], "slippage_guard")
+        self.assertEqual(mark["entry_time"], self.ENTRY_TIME)
+        self.assertEqual(mark["slippage_r"], 1.6317)
+        self.assertIn("PAPER ONLY", notes[0])
+
+    def test_recap_line_labels_paper_only(self):
+        from datetime import date
+        events = [
+            {"type": "entry", "strategy": "prime",
+             "time": self.ENTRY_TIME, "side": "SHORT",
+             "entry": 3640.62, "stop": 3648.73,
+             "target": 3620.35, "lots": 0.12},
+            {"type": "exit", "strategy": "prime",
+             "time": "2026-12-16 21:30:00+07:00", "side": "SHORT",
+             "outcome": "stop", "exit_price": 3648.73,
+             "net_R": -1.04, "pnl_usd": -104, "entry": 3640.62,
+             "entry_time": self.ENTRY_TIME, "stop": 3648.73,
+             "target": 3620.35, "lots": 0.12, "paper_only": True,
+             "demo_closed_early": {
+                 "at": "2026-12-16T20:30:56+07:00",
+                 "reason": "slippage_guard",
+                 "slippage_r": 1.6317}}]
+        (Path(self.tmp.name)
+         / "demo_paper_trades.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events))
+        (Path(self.tmp.name) / "demo_state.json").write_text(
+            json.dumps(w.empty_state()))
+        text = daemon.session_recap_text("prime", date(2026, 12, 16))
+        self.assertIn("paper-only (demo closed 20:30, "
+                      "slippage guard)", text)
+        charts = daemon.session_recap_charts(
+            "prime", date(2026, 12, 16))
+        self.assertIn("📄 1 paper-only", charts[0][0])
 
 
 if __name__ == "__main__":

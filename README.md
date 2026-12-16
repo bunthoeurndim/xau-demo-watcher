@@ -58,6 +58,18 @@ PATCH/verify failure keeps the original SL/TP, warns once, and
 retries next cycle. Dry-run logs `would_adjust` /
 `would_close_slippage` and writes nothing.
 
+**Paper-only exit labelling** (v1.1.11, 2026-12-16): when the
+slippage guard closes the demo position early, the trader writes a
+`demo_closed_early` marker (entry time, strategy, close time,
+reason, slippage R) into trader state. The paper trade keeps
+running for the record, and its later exit (and Asia BE-arm) alert
+is labelled **PAPER ONLY** with the demo close time/reason — never
+readable as a late Exness stop. Exit chart caption, session recap
+and morning digest lines/captions also mark the trade paper-only;
+the exit log/journal carry `paper_only` + `demo_closed_early`.
+WS instant-exit dedupe is unchanged (the instant alert already
+covered the real close).
+
 **Chart snapshots** (approved 2026-12-14, watcher v1.1.5; event
 drawings v1.1.7): after a setup, progress (candle 6), entry,
 breakeven-lock or exit alert is actually sent — stale-suppressed

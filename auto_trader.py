@@ -260,6 +260,19 @@ def record_fill(open_pos, fill, paper_entry, stop_dist):
     return slippage
 
 
+def demo_closed_early_mark(entry_time, strategy, reason,
+                           slippage_r=None, at=None):
+    """Trader-state marker (v1.1.11): demo position closed early
+    while the paper trade runs on. Watcher reads it to label the
+    later paper exit PAPER ONLY with time/reason (2026-12-16:
+    guard closed demo 20:30, unlabelled paper stop alert 21:45
+    read as a late Exness stop)."""
+    return {"entry_time": entry_time, "strategy": strategy,
+            "at": at or datetime.now().astimezone().isoformat(
+                timespec="seconds"),
+            "reason": reason, "slippage_r": slippage_r}
+
+
 def handle_fill_reconciliation(client, open_pos, owner_active, live,
                                log, notify):
     """Re-anchor demo SL/TP to the actual fill price (2026-12-15).
@@ -326,8 +339,13 @@ def handle_fill_reconciliation(client, open_pos, owner_active, live,
                  "close_status": status, "ack": ack, "retry": True})
             notify(f"{prefix}⛔ Demo position closed: fill slippage "
                    f"{open_pos.get('slippage_r')}R exceeded the "
-                   f"{SLIPPAGE_GUARD_R}R guard. Paper record unchanged.")
+                   f"{SLIPPAGE_GUARD_R}R guard. Paper trade continues "
+                   f"for the record; its later exit alert will be "
+                   f"labelled PAPER ONLY.")
             open_pos["slippage_closed"] = True
+            open_pos["demo_closed_early"] = demo_closed_early_mark(
+                entry_time, strategy, "slippage_guard",
+                slippage_r=open_pos.get("slippage_r"))
             return True
         log({"action": "slippage_close_failed", "strategy": strategy,
              "position_id": open_pos.get("position_id"),
@@ -712,6 +730,9 @@ def main(argv=None):
                 client, open_pos, actives.get(owner), live, log,
                 lambda text: send_telegram(text, chat_id, args.print_only)):
             if open_pos.get("slippage_closed"):
+                if open_pos.get("demo_closed_early"):
+                    tstate["demo_closed_early"] = \
+                        open_pos["demo_closed_early"]
                 tstate["open_position"] = None
                 open_pos = None
             save_json(state_path, tstate)
@@ -903,8 +924,14 @@ def main(argv=None):
                         f"fill ${fill:,.2f} slipped ${slippage:+,.2f} "
                         f"({slippage_r}R) from paper entry "
                         f"${entry:,.2f}, beyond the {SLIPPAGE_GUARD_R}R "
-                        f"guard. Paper record unchanged.",
+                        f"guard. Paper trade continues for the record; "
+                        f"its later exit alert will be labelled "
+                        f"PAPER ONLY.",
                         chat_id, args.print_only)
+                    tstate["demo_closed_early"] = \
+                        demo_closed_early_mark(
+                            entry_time, strategy, "slippage_guard",
+                            slippage_r=slippage_r, at=now)
                     tstate["open_position"] = None
                 else:
                     log({"action": "slippage_close_failed",

@@ -150,6 +150,59 @@ def demo_exit_notified(entry_time, strategy):
         return False
 
 
+def _trader_state_mark(key, entry_time, strategy):
+    """Marker dict from trader state matching this entry, or None.
+    Fail-open: any read problem means no marker."""
+    try:
+        with open(data_dir() / "trader_state_demo.json") as f:
+            mark = (json.load(f) or {}).get(key) or {}
+        if (str(mark.get("entry_time")) == str(entry_time)
+                and str(mark.get("strategy", "prime"))
+                == str(strategy)):
+            return mark
+    except Exception:
+        pass
+    return None
+
+
+def demo_closed_early(entry_time, strategy):
+    """Marker when the demo position for this paper trade was
+    already closed early (e.g. slippage guard, v1.1.11) while the
+    paper trade kept running for the record. Written by
+    auto_trader.py into trader state; the paper exit alert must
+    then be labelled PAPER ONLY with the demo close time/reason,
+    so it never reads as a late Exness stop (2026-12-16 incident:
+    guard closed demo 20:30, unlabelled paper stop alert 21:45).
+    Returns the marker dict or None."""
+    return _trader_state_mark("demo_closed_early", entry_time,
+                              strategy)
+
+
+def demo_exit_notified_mark(entry_time, strategy):
+    """WS instant-exit marker dict (at/outcome) or None."""
+    return _trader_state_mark("demo_exit_notified", entry_time,
+                              strategy)
+
+
+def _closed_early_note(mark):
+    """Simple-words paper-only line for a demo_closed_early mark."""
+    try:
+        at = f"{parse_dt(mark['at']):%H:%M:%S}"
+    except Exception:
+        at = "earlier"
+    reason = str(mark.get("reason") or "closed early")
+    if reason == "slippage_guard":
+        slip_r = mark.get("slippage_r")
+        detail = (f"slippage guard — fill slipped {slip_r}R, "
+                  f"beyond the 0.3R guard" if slip_r is not None
+                  else "slippage guard")
+    else:
+        detail = reason.replace("_", " ")
+    return (f"📄 Paper only — demo position already closed {at} "
+            f"({detail}). This is the paper record, not a new "
+            f"Exness close.")
+
+
 def creds_path():
     return os.environ.get("EXNESS_CREDENTIALS_FILE", "") or None
 
@@ -1319,7 +1372,9 @@ def demo_digest_text(state):
             for e in exits:
                 icon = {"target": "🎯", "stop": "🛑",
                         "breakeven_lock": "🔒"}.get(e["outcome"], "⏱️")
-                parts.append(f"{icon} {e['side']} {e['outcome']} {e['net_R']:+.2f}R ({e['pnl_usd']:+d}$) {hhmm(e['_t'])}")
+                paper = (" 📄paper-only (demo closed early)"
+                         if e.get("paper_only") else "")
+                parts.append(f"{icon} {e['side']} {e['outcome']} {e['net_R']:+.2f}R ({e['pnl_usd']:+d}$) {hhmm(e['_t'])}{paper}")
             out.append("Exits (%d): %s" % (len(exits), " · ".join(parts)))
         else:
             out.append("Exits (0)")
@@ -1354,6 +1409,8 @@ def demo_digest_text(state):
                         if active.get("be_armed") and active.get("be_stop")
                         else active["stop"])
             lock_note = " · 🔒 lock armed" if active.get("be_armed") else ""
+            if demo_closed_early(active.get("entry_time"), tag):
+                lock_note += " · 📄 paper-only (demo closed early)"
             open_lines.append(
                 f"{STRATEGIES[tag]['prefix']}{side} ${active['entry']:,.2f} "
                 f"(SL ${eff_stop:,.2f} · TP ${active['target']:,.2f} · "
@@ -1482,12 +1539,16 @@ def demo_digest_charts(state, now=None):
             if tag in per_tag:
                 per_tag[tag]["trades"] += 1
         net_r = sum(v["net_r"] for v in per_tag.values())
+        paper_n = sum(1 for ev in events
+                      if ev.get("type") == "exit"
+                      and ev.get("paper_only"))
         base = (f"📋 📸 DIGEST {yesterday:%a %b} {yesterday.day} · "
                 f"🟢 PRIME {per_tag['prime']['trades']} trades "
                 f"{per_tag['prime']['net_r']:+.2f}R + "
                 f"🟡 ASIA {per_tag['asia']['trades']} trades "
                 f"{per_tag['asia']['net_r']:+.2f}R · "
-                f"combined net {net_r:+.2f}R")
+                f"combined net {net_r:+.2f}R"
+                + (f" · 📄 {paper_n} paper-only" if paper_n else ""))
         if not trades:
             return [(base + " · quiet day · OANDA:XAUUSD 15m", [])]
         chunks = trades_chart_chunks(trades)
@@ -1606,14 +1667,18 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
                 a["be_armed"] = True
                 a["be_stop"] = be_stop
                 side = "LONG" if direction == 1 else "SHORT"
+                early = demo_closed_early(a["entry_time"], tag)
                 sent = _alert(strat,
-                       f"🔒 Breakeven+lock armed — {side} (DEMO)\n"
+                       f"🔒 Breakeven+lock armed — {side} "
+                       f"({'PAPER ONLY' if early else 'DEMO'})\n"
                        f"Price reached +2R on the {t:%H:%M} candle "
                        f"(entry ${a['entry']:,.2f})\n"
                        f"Stop moves to ${be_stop:,.2f} from the next "
                        f"candle · target unchanged ${target:,.2f}\n"
                        f"Worst case is now a small locked profit "
-                       f"instead of a loss.",
+                       f"instead of a loss."
+                       + (f"\n{_closed_early_note(early)}"
+                          if early else ""),
                        t, chat_id, dry_run, now)
                 if sent:
                     maybe_chart_snapshot(
@@ -1642,13 +1707,22 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
     reason = {"target": "target hit", "stop": "stop hit",
               "breakeven_lock": "locked profit exit (breakeven+lock)",
               "timeout": "time up (max hold)"}[outcome]
-    text = (f"{icon} EXIT — {side} closed (DEMO)\n"
+    # Paper-only labelling (v1.1.11): demo already closed early
+    # (slippage guard) while paper ran on -> say so loudly, with
+    # the demo close time/reason. WS-notified exits keep the
+    # existing dedupe (instant alert already covered the real
+    # close; no duplicate), but the log records the marker.
+    early = demo_closed_early(a["entry_time"], tag)
+    ws_mark = demo_exit_notified_mark(a["entry_time"], tag)
+    text = (f"{icon} EXIT — {side} closed "
+            f"({'PAPER ONLY' if early else 'DEMO'})\n"
             f"Reason: {reason} on the {t:%H:%M} candle\n"
             f"Exit price: ${exit_price:,.2f} · "
             f"entry was ${a['entry']:,.2f}\n"
             f"Result: {net_r:+.2f}R ({pnl:+d}$) · "
-            f"{a['bars_held']} candles held.")
-    if demo_exit_notified(a["entry_time"], tag):
+            f"{a['bars_held']} candles held."
+            + (f"\n{_closed_early_note(early)}" if early else ""))
+    if ws_mark and not early:
         # WS instant alert already covered this exit; paper exit
         # below is still logged, no duplicate text/photo.
         print(f"[exit {tag} {outcome}] instant WS alert already "
@@ -1656,26 +1730,44 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
     elif _alert(strat, text, t, chat_id, dry_run, now):
         maybe_chart_snapshot(
             strat, "EXIT", side,
-            f"{outcome} {net_r:+.2f}R", t, chat_id, dry_run, now,
+            f"{outcome} {net_r:+.2f}R"
+            + (" · 📄 paper-only" if early else ""),
+            t, chat_id, dry_run, now,
             drawings=exit_drawings(
                 a, outcome, exit_price, net_r,
                 a.get("lots") or floor_lots(a["stop_dist"])))
     # stop/target/lots/signal_time ride along so recap/digest
     # charts can draw a trade that closed in their window but
-    # was entered before it.
-    log_event({"type": "exit", "strategy": tag, "time": fmt_dt(t),
+    # was entered before it. demo_closed_early/paper_only ride
+    # along so recap/digest lines can label the trade paper-only
+    # after the trader-state marker has moved on.
+    exit_event = {"type": "exit", "strategy": tag, "time": fmt_dt(t),
                "side": side, "outcome": outcome,
                "exit_price": round(exit_price, 2),
                "net_R": round(net_r, 2), "pnl_usd": pnl,
                "entry": a["entry"], "entry_time": a["entry_time"],
                "stop": a["stop"], "target": a["target"],
                "lots": a.get("lots") or floor_lots(a["stop_dist"]),
-               "signal_time": a.get("signal_time")})
-    log_journal({"type": "exit", "strategy": tag, "time": fmt_dt(t),
-                 "side": side, "outcome": outcome,
-                 "exit_price": round(exit_price, 2),
-                 "net_R": round(net_r, 2), "pnl_usd": pnl,
-                 "entry": a["entry"], "entry_time": a["entry_time"],
+               "signal_time": a.get("signal_time")}
+    if early:
+        exit_event["paper_only"] = True
+        exit_event["demo_closed_early"] = {
+            "at": early.get("at"), "reason": early.get("reason"),
+            "slippage_r": early.get("slippage_r")}
+    if ws_mark:
+        exit_event["demo_exit_notified"] = {
+            "at": ws_mark.get("at"),
+            "outcome": ws_mark.get("outcome"),
+            "via": ws_mark.get("via")}
+    log_event(exit_event)
+    log_journal({**{k: exit_event[k] for k in
+                    ("type", "strategy", "time", "side", "outcome",
+                     "exit_price", "net_R", "pnl_usd", "entry",
+                     "entry_time")},
+                 **({"paper_only": True,
+                     "demo_closed_early":
+                         exit_event["demo_closed_early"]}
+                    if early else {}),
                  "ctx": a.get("ctx")})
     slot["active"] = None
     if outcome == "breakeven_lock" and state is not None:

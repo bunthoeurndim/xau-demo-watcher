@@ -79,7 +79,7 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.1.10-homedroid"
+VERSION = "1.1.11-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
@@ -559,11 +559,24 @@ def session_recap_text(tag, session_date):
             entry_hhmm = f"{watcher.parse_dt(ev['entry_time']):%H:%M}"
         except Exception:
             entry_hhmm = "?"
+        paper_note = ""
+        if ev.get("paper_only"):
+            early = ev.get("demo_closed_early") or {}
+            try:
+                at = f"{watcher.parse_dt(early['at']):%H:%M}"
+            except Exception:
+                at = "earlier"
+            reason = str(early.get("reason") or "closed early")
+            reason = ("slippage guard" if reason == "slippage_guard"
+                      else reason.replace("_", " "))
+            paper_note = (f" · 📄 paper-only (demo closed {at}, "
+                          f"{reason})")
         lines.append(
             f"• {ev.get('side', '?')} {entry_hhmm} @ "
             f"${ev.get('entry', 0):,.2f} → exit {ev['_t']:%H:%M}, "
             f"{outcome_words.get(ev.get('outcome'), ev.get('outcome'))}, "
-            f"{ev.get('net_R', 0):+.2f}R ({ev.get('pnl_usd', 0):+d}$)")
+            f"{ev.get('net_R', 0):+.2f}R ({ev.get('pnl_usd', 0):+d}$)"
+            f"{paper_note}")
     open_trade = _open_trade(tag, session_date)
     open_entry_time = (open_trade.get("entry_time")
                        if open_trade else None)
@@ -588,12 +601,15 @@ def session_recap_text(tag, session_date):
                     if open_trade.get("be_armed")
                     and open_trade.get("be_stop")
                     else open_trade.get("stop", 0))
+        paper_open = (" · 📄 paper-only (demo closed early)"
+                      if watcher.demo_closed_early(
+                          open_entry_time, tag) else "")
         lines.append(
             f"• Still open: {side} {entry_hhmm} @ "
             f"${open_trade.get('entry', 0):,.2f} · "
             f"stop ${eff_stop:,.2f} · "
             f"target ${open_trade.get('target', 0):,.2f} "
-            "(not in net)")
+            f"(not in net){paper_open}")
 
     net_r = sum(ev.get("net_R", 0) for ev in exits)
     net_usd = sum(ev.get("pnl_usd", 0) for ev in exits)
@@ -652,13 +668,17 @@ def session_recap_charts(tag, session_date):
             if t in per_tag:
                 per_tag[t]["trades"] += 1
         net_r = sum(v["net_r"] for v in per_tag.values())
+        paper_n = sum(1 for ev in events
+                      if ev.get("type") == "exit"
+                      and ev.get("paper_only"))
         base = (f"{label} · 📸 RECAP {session_date:%a %b} "
                 f"{session_date.day} · "
                 f"🟡 ASIA {per_tag['asia']['trades']} trades "
                 f"{per_tag['asia']['net_r']:+.2f}R + "
                 f"🟢 PRIME {per_tag['prime']['trades']} trades "
                 f"{per_tag['prime']['net_r']:+.2f}R · "
-                f"day net {net_r:+.2f}R")
+                f"day net {net_r:+.2f}R"
+                + (f" · 📄 {paper_n} paper-only" if paper_n else ""))
         if not trades:
             return [(base + " · quiet day · OANDA:XAUUSD 15m", [])]
         chunks = watcher.trades_chart_chunks(trades)
