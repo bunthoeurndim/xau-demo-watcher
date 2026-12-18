@@ -35,16 +35,16 @@ What blocks an order:
   prime         entry bar outside its strategy session (Prime Mon-Fri
                 18:00-23:00, Asia Mon-Fri 07:00-16:00 Phnom Penh;
                 order field "strategy", default prime)
-  position      a trade is already open (paper log or portfolio), or a second
-                order in the same batch
+  (position     open trades do NOT block -- multi-position since
+                2026-12-18, Master B; daily caps below are binding)
   daily limit   more than max_orders_per_day (3) placed today
   daily loss    today's realised P&L already at or past -max_daily_loss_usd
 
 The paper log (files/paper_trades.jsonl) is the source of truth for the
-position and daily-loss checks when --paper-log is given: an entry with no
-later exit is an open trade, and today's realised P&L is the sum of today's
-exit pnl_usd. --today-pnl overrides the log's figure. A live portfolio file
-(--portfolio) with an open XAUUSD position blocks the same way.
+daily-cap checks when --paper-log is given: today's entry count and
+realised P&L (sum of today's exit pnl_usd), both strategies combined.
+--today-pnl overrides the log's figure. Open trades are reported as a
+warning only; they never block (multi-position, 2026-12-18).
 """
 
 import argparse
@@ -171,7 +171,7 @@ def paper_log_state(path, today):
             when = parse_time(ev.get("time"))
             # Untagged historical events are Prime. Daily counts and
             # P&L combine both strategies (combined caps); the open
-            # check is the shared one-position slot.
+            # check is informational (multi-position).
             strategy = str(ev.get("strategy", "prime"))
             if kind == "entry":
                 entries[(str(ev.get("time")), strategy)] = ev
@@ -217,10 +217,10 @@ def check(orders, cfg, portfolio=None, state=None, today=None,
     if not c.get("paper", True):
         warnings.append("LIVE account (\"paper\": false): these orders use real money")
     if paper_log and not os.path.exists(paper_log):
-        warnings.append("paper log not found at %s: open-position and daily-loss checks skipped"
+        warnings.append("paper log not found at %s: daily-cap checks skipped"
                         % paper_log)
     if open_entry:
-        warnings.append("a trade is already open (entered %s, %s @ %s)"
+        warnings.append("a trade is already open, allowed (entered %s, %s @ %s)"
                         % (open_entry.get("time"), open_entry.get("side"),
                            _num(open_entry.get("entry")) if _f(open_entry.get("entry")) else "?"))
     open_blocked = open_entry is not None
@@ -331,14 +331,11 @@ def check(orders, cfg, portfolio=None, state=None, today=None,
         elif o.get("time") is None:
             warns.append("no time given: prime-hours check skipped")
 
-        # one position at a time
-        if open_blocked or portfolio_open:
-            reasons.append("position: a trade is already open; one position at a time")
+        # Multi-position (2026-12-18, Master B): open trades never
+        # block an eligible entry, and same-side repeats are fine.
+        # The binding limits are the daily caps below: max 3
+        # entries/day combined and $300 realised daily loss.
         key = (sym, side)
-        if key in seen:
-            reasons.append("duplicate: a second %s %s in this batch" % (side, sym))
-        if key in placed_keys:
-            reasons.append("duplicate: a %s %s was already placed today" % (side, sym))
 
         # daily limit: 3 trades a day
         passed_so_far = sum(1 for r in results if r["verdict"] == "PASS")
@@ -354,8 +351,6 @@ def check(orders, cfg, portfolio=None, state=None, today=None,
                            % (money(today_pnl), money(loss_cap)))
 
         verdict = "BLOCK" if reasons else "PASS"
-        if verdict == "PASS":
-            open_blocked = True  # this order would open the one position
         seen.add(key)
         results.append({
             "index": i, "symbol": sym, "side": side,

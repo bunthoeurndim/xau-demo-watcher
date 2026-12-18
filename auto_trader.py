@@ -10,8 +10,11 @@ config account and the credentials account are the demo account
 credentials/config are not in this package at all.
 
 Per new entry:
-  1. Snapshot the demo account (balance + open positions). An open
-     position means one-position is already taken: skip.
+  1. Snapshot the demo account (balance + open positions).
+     Multi-position (2026-12-18, Master B): tracked open positions
+     never block a new eligible entry (max 3 entries/day + $300
+     realised daily loss caps bind, via the gate); an UNTRACKED
+     real position (manual/unknown) still skips for safety.
   2. Balance guard: balance must cover the trade's actual risk, and warn
      when balance is under 10x the risk target.
   3. Risk gate (risk_gate/check.py, in-process) on the order, run
@@ -24,8 +27,10 @@ Per new entry:
 Sizing: lots = floor(risk_usd / stop_dist / 100, 2), clamped to the
 0.01 minimum. Actual risk is reported, not assumed.
 
-Exits mirror the paper trade: SL/TP close server-side; on a paper
-timeout exit the trader closes the demo position via the API (live) or
+Exits mirror the paper trade: SL/TP close server-side (no max-hold
+timeout since 2026-12-18, Master B decision); on a paper
+breakeven_lock exit the trader closes the demo position via the API
+(live, if the server-side lock stop did not already close it) or
 logs what it would close (dry-run). Asia breakeven+lock (2026-12-14
 experiment): when the paper trade arms the lock, the trader moves the
 demo stop to the lock price server-side by PATCH-ing the attached
@@ -80,8 +85,10 @@ PRICE_DIGITS = 3
 VOLUME_MIN = 0.01
 GATE_CONFIG = HERE / "risk_gate" / "gate_config.json"
 # Parallel strategies (2026-12-11): Prime (evening) + Asia (daytime),
-# same rule, separate tracking, one shared position slot, combined
-# daily caps (enforced by the risk gate over the shared paper log).
+# same rule, separate tracking. Multi-position entries (2026-12-18,
+# Master B): any eligible setup may enter while other trades are
+# open; combined caps max 3 entries/day + $300 realised daily loss
+# (watcher + risk gate over the shared paper log).
 STRATEGY_PREFIX = {"prime": "🟢 PRIME · ", "asia": "🟡 ASIA · "}
 # Fill slippage (2026-12-15): guard closes a NEW demo position when
 # |fill - paper entry| exceeds this fraction of the stop distance;
@@ -187,18 +194,91 @@ def latest_exit_for(paper_log_path, entry_time, strategy="prime"):
 
 
 def paper_actives(paper):
-    """{strategy: active-or-None} from watcher state, accepting both
-    the current strategies shape and the old {pending, active} shape
-    (old active is Prime)."""
+    """{strategy: [open trades]} from watcher state. Accepts the
+    current list shape (multi-position, 2026-12-18), the legacy
+    single-dict shape, and the old {pending, active} shape (old
+    active is Prime)."""
+    def as_list(active):
+        if isinstance(active, list):
+            return [a for a in active if isinstance(a, dict)]
+        if isinstance(active, dict):
+            return [active]
+        return []
     strategies = paper.get("strategies") if isinstance(paper, dict) else None
     if isinstance(strategies, dict):
         out = {}
         for tag in ("prime", "asia"):
             slot = strategies.get(tag)
-            out[tag] = slot.get("active") if isinstance(slot, dict) else None
+            out[tag] = as_list(slot.get("active")) \
+                if isinstance(slot, dict) else []
         return out
-    return {"prime": paper.get("active") if isinstance(paper, dict) else None,
-            "asia": None}
+    return {"prime": as_list(paper.get("active"))
+            if isinstance(paper, dict) else [],
+            "asia": []}
+
+
+def trade_key(strategy, entry_time):
+    return f"{strategy}|{entry_time}"
+
+
+def normalize_tstate(tstate):
+    """Coerce trader state to multi-position shape in place:
+    open_positions [..], seen_entries [keys], per-trade marker
+    dicts demo_closed_early_marks / demo_exit_notified_marks.
+    Legacy single open_position / last_entry_* / single markers
+    migrate in; legacy keys are kept as mirrors of the latest
+    values so a rollback still sees one position/marker."""
+    if not isinstance(tstate, dict):
+        tstate = {}
+    positions = tstate.get("open_positions")
+    if not isinstance(positions, list):
+        positions = []
+    positions = [p for p in positions if isinstance(p, dict)]
+    legacy_pos = tstate.get("open_position")
+    if isinstance(legacy_pos, dict) and legacy_pos not in positions:
+        positions.append(legacy_pos)
+    tstate["open_positions"] = positions
+    seen = tstate.get("seen_entries")
+    if not isinstance(seen, list):
+        seen = []
+    seen = [str(k) for k in seen]
+    if tstate.get("last_entry_time"):
+        key = trade_key(str(tstate.get("last_entry_strategy",
+                                       "prime")),
+                        tstate["last_entry_time"])
+        if key not in seen:
+            seen.append(key)
+    tstate["seen_entries"] = seen
+    for key in ("demo_closed_early", "demo_exit_notified"):
+        marks = tstate.get(key + "_marks")
+        if not isinstance(marks, dict):
+            marks = {}
+        legacy = tstate.get(key)
+        if isinstance(legacy, dict) and legacy.get("entry_time"):
+            marks.setdefault(
+                trade_key(str(legacy.get("strategy", "prime")),
+                          legacy["entry_time"]), legacy)
+        tstate[key + "_marks"] = marks
+    return tstate
+
+
+def save_tstate(path, tstate):
+    """Save with legacy mirrors refreshed (first open position,
+    latest markers) for rollback compatibility."""
+    normalize_tstate(tstate)
+    tstate["open_position"] = (tstate["open_positions"][0]
+                               if tstate["open_positions"] else None)
+    for key in ("demo_closed_early", "demo_exit_notified"):
+        marks = tstate[key + "_marks"]
+        tstate[key] = (list(marks.values())[-1] if marks else None)
+    save_json(path, tstate)
+
+
+def add_marker(tstate, key, mark):
+    normalize_tstate(tstate)
+    tstate[key + "_marks"][trade_key(
+        str(mark.get("strategy", "prime")),
+        mark.get("entry_time"))] = mark
 
 
 def slippage_guard_trips(slippage, stop_dist):
@@ -652,17 +732,11 @@ def main(argv=None):
         live = True
     mode = "live" if live else "dry-run"
 
-    tstate = load_json(state_path, {"last_entry_time": None, "open_position": None})
-    paper = load_json(paper_state, {"last_bar": None, "pending": None, "active": None})
-    actives = paper_actives(paper)
-    # Shared one-position slot: at most one strategy should be active.
-    # If both somehow are (corrupt/manual state), Prime wins and the
-    # anomaly is logged; the other entry is not traded.
-    active_tag = next((tag for tag in ("prime", "asia") if actives[tag]), None)
-    active = actives[active_tag] if active_tag else None
-    if actives["prime"] and actives["asia"]:
-        print("WARNING: both strategies active in paper state; "
-              "trading Prime only", file=sys.stderr)
+    tstate = normalize_tstate(load_json(
+        state_path, {"last_entry_time": None, "open_position": None}))
+    paper = load_json(paper_state, {"last_bar": None, "pending": None,
+                                    "active": []})
+    actives = paper_actives(paper)  # {strategy: [open paper trades]}
 
     def log(event):
         event["at"] = now
@@ -670,21 +744,24 @@ def main(argv=None):
         append_log(log_path, event)
         print(json.dumps(event))
 
-    # --- exits: the paper trade closed; reconcile any real position. ---
-    # The open position records its owner strategy; it reconciles when
-    # THAT strategy's paper trade is gone (matched by entry_time +
-    # strategy), even if the other strategy has since entered.
-    open_pos = tstate.get("open_position")
-    if open_pos:
+    def owner_active_for(open_pos):
+        """The paper trade owning this demo position, or None."""
         owner = str(open_pos.get("strategy", "prime"))
-        owner_active = actives.get(owner)
-        owner_still_open = bool(
-            owner_active
-            and str(owner_active.get("entry_time")) == str(open_pos.get("entry_time")))
-    else:
-        owner, owner_still_open = "prime", False
-    if open_pos and not owner_still_open:
-        ex = latest_exit_for(paper_log, open_pos.get("entry_time"), owner)
+        for trade in actives.get(owner, []):
+            if str(trade.get("entry_time")) == str(
+                    open_pos.get("entry_time")):
+                return trade
+        return None
+
+    # --- exits: reconcile every tracked demo position whose paper
+    # trade has closed (matched by entry_time + strategy), even
+    # while other trades remain open (multi-position). ---
+    for open_pos in list(tstate["open_positions"]):
+        owner = str(open_pos.get("strategy", "prime"))
+        if owner_active_for(open_pos) is not None:
+            continue
+        ex = latest_exit_for(paper_log, open_pos.get("entry_time"),
+                             owner)
         outcome = (ex or {}).get("outcome", "unknown")
         prefix = STRATEGY_PREFIX.get(owner, "")
         if live:
@@ -692,72 +769,101 @@ def main(argv=None):
             still_open = []
             if status == 200:
                 still_open = [p for p in snap.get("positions", [])
-                              if str(p.get("position_id")) == str(open_pos.get("position_id"))]
+                              if str(p.get("position_id")) == str(
+                                  open_pos.get("position_id"))]
             if still_open:
-                s2, ack = client.close_position(open_pos["position_id"],
-                                                idempotency_key=open_pos.get("close_key") or None)
+                s2, ack = client.close_position(
+                    open_pos["position_id"],
+                    idempotency_key=open_pos.get("close_key") or None)
                 log({"action": "close", "strategy": owner,
                      "position_id": open_pos.get("position_id"),
-                     "outcome": outcome, "close_status": s2, "ack": ack})
+                     "entry_time": open_pos.get("entry_time"),
+                     "outcome": outcome, "close_status": s2,
+                     "ack": ack})
                 send_telegram(
-                    f"{prefix}🔒 AUTO closed {open_pos['side']} (paper exit: {outcome}).", chat_id, args.print_only)
+                    f"{prefix}🔒 AUTO closed {open_pos['side']} "
+                    f"(paper exit: {outcome}).",
+                    chat_id, args.print_only)
             else:
                 log({"action": "already_closed", "strategy": owner,
                      "position_id": open_pos.get("position_id"),
+                     "entry_time": open_pos.get("entry_time"),
                      "outcome": outcome})
         else:
-            # Timeout and Asia breakeven_lock exits have no server-side
-            # close at the paper price, so live mode closes via API;
-            # dry-run logs the same would-close.
-            api_close = outcome in ("timeout", "breakeven_lock")
-            log({"action": "would_close" if api_close else "exit_observed",
+            # Asia breakeven_lock exits may have no server-side close
+            # at the paper price, so live mode closes via API;
+            # dry-run logs the same would-close. (No timeout exit
+            # since 2026-12-18.)
+            api_close = outcome == "breakeven_lock"
+            log({"action": "would_close" if api_close
+                 else "exit_observed",
                  "strategy": owner,
-                 "position_id": open_pos.get("position_id"), "outcome": outcome,
+                 "position_id": open_pos.get("position_id"),
+                 "entry_time": open_pos.get("entry_time"),
+                 "outcome": outcome,
                  "note": "dry-run: no real position exists"})
             if api_close:
                 send_telegram(
-                    f"{prefix}🤖 DRY-RUN would close position (paper {outcome} exit). "
-                    f"No real position exists.", chat_id, args.print_only)
-        tstate["open_position"] = None
-        save_json(state_path, tstate)
+                    f"{prefix}🤖 DRY-RUN would close position "
+                    f"(paper {outcome} exit). "
+                    f"No real position exists.",
+                    chat_id, args.print_only)
+        tstate["open_positions"].remove(open_pos)
+        save_tstate(state_path, tstate)
 
-    # --- Fill slippage: re-anchor SL/TP to actual fill (2026-12-15).
-    # Runs before the BE stop-move so an armed lock then moves the
-    # stop preserving the fill-relative target; reconciliation itself
-    # never touches an armed lock stop. ---
-    if open_pos and owner_still_open:
+    # --- Fill slippage + Asia BE stop-move, per still-open trade.
+    # Fill reconciliation runs before the BE stop-move so an armed
+    # lock then moves the stop preserving the fill-relative
+    # target; reconciliation never touches an armed lock stop. ---
+    for open_pos in list(tstate["open_positions"]):
+        owner_active = owner_active_for(open_pos)
+        if owner_active is None:
+            continue
         if handle_fill_reconciliation(
-                client, open_pos, actives.get(owner), live, log,
-                lambda text: send_telegram(text, chat_id, args.print_only)):
+                client, open_pos, owner_active, live, log,
+                lambda text: send_telegram(text, chat_id,
+                                           args.print_only)):
             if open_pos.get("slippage_closed"):
                 if open_pos.get("demo_closed_early"):
-                    tstate["demo_closed_early"] = \
-                        open_pos["demo_closed_early"]
-                tstate["open_position"] = None
-                open_pos = None
-            save_json(state_path, tstate)
-
-    # --- Asia breakeven+lock: move demo stop to the lock price. ---
-    if open_pos and owner_still_open:
+                    add_marker(tstate, "demo_closed_early",
+                               open_pos["demo_closed_early"])
+                if open_pos in tstate["open_positions"]:
+                    tstate["open_positions"].remove(open_pos)
+                save_tstate(state_path, tstate)
+                continue
+            save_tstate(state_path, tstate)
         if handle_be_stop_move(
-                client, open_pos, actives.get(owner), live, log,
-                lambda text: send_telegram(text, chat_id, args.print_only)):
-            save_json(state_path, tstate)
+                client, open_pos, owner_active, live, log,
+                lambda text: send_telegram(text, chat_id,
+                                           args.print_only)):
+            save_tstate(state_path, tstate)
 
-    # --- entries: a new paper trade appeared. ---
-    # Seen-entries are keyed by (strategy, entry_time); a pre-Asia
-    # trader state has no last_entry_strategy and means Prime.
-    seen = (str(tstate.get("last_entry_strategy", "prime")),
-            str(tstate.get("last_entry_time")))
-    if active and (active_tag, str(active.get("entry_time"))) != seen:
-        strategy = active_tag
+    # --- entries: every new paper trade not yet seen, Prime first
+    # then Asia, chronological within a strategy. Multi-position:
+    # open trades never block; the gate enforces max 3 entries/day
+    # + $300 realised daily loss combined. ---
+    seen = set(tstate["seen_entries"])
+    new_entries = []
+    for tag in ("prime", "asia"):
+        for trade in actives[tag]:
+            if trade_key(tag, trade.get("entry_time")) not in seen:
+                new_entries.append((tag, trade))
+    if not new_entries:
+        print("no new paper entry to act on")
+        return 0
+
+    for strategy, active in new_entries:
         prefix = STRATEGY_PREFIX.get(strategy, "")
         entry_time = str(active["entry_time"])
 
-        def mark_seen():
+        def mark_seen(strategy=strategy, entry_time=entry_time):
+            key = trade_key(strategy, entry_time)
+            if key not in tstate["seen_entries"]:
+                tstate["seen_entries"].append(key)
             tstate["last_entry_time"] = entry_time
             tstate["last_entry_strategy"] = strategy
-            save_json(state_path, tstate)
+            save_tstate(state_path, tstate)
+
         direction = int(active["dir"])
         side = "LONG" if direction == 1 else "SHORT"
         api_side = "buy" if direction == 1 else "sell"
@@ -770,40 +876,57 @@ def main(argv=None):
                  "entry": entry, "stop": stop, "target": target,
                  "time": entry_time, "strategy": strategy}
 
-        # 1. Snapshot: demo positions + balance. Transient failure -> retry later.
+        # 1. Snapshot: demo positions + balance. Transient failure
+        # -> retry later (entry stays unseen).
         try:
             status, snap = client.get_snapshot()
-        except (FileNotFoundError, PermissionError, ValueError, RuntimeError) as e:
-            print(f"snapshot unavailable, retry later: {e}", file=sys.stderr)
+        except (FileNotFoundError, PermissionError, ValueError,
+                RuntimeError) as e:
+            print(f"snapshot unavailable, retry later: {e}",
+                  file=sys.stderr)
             return 1
         if status != 200:
-            print(f"snapshot failed ({status}): {snap}, retry later", file=sys.stderr)
+            print(f"snapshot failed ({status}): {snap}, retry later",
+                  file=sys.stderr)
             return 1
         positions = snap.get("positions", []) or []
-        raw_balance = float(snap.get("account_state", {}).get("balance", 0))
+        raw_balance = float(snap.get("account_state", {}).get(
+            "balance", 0))
         balance_usd = raw_balance  # demo account is USD, not USC
 
-        if positions:
-            log({"strategy": strategy, "action": "skipped", "reason": "real_position_open",
+        # Tracked positions are ours and never block. An untracked
+        # real position is unknown/manual: skip for safety.
+        tracked_ids = {str(p.get("position_id"))
+                       for p in tstate["open_positions"]}
+        untracked = [p for p in positions
+                     if str(p.get("position_id")) not in tracked_ids]
+        if untracked:
+            log({"strategy": strategy, "action": "skipped",
+                 "reason": "untracked_real_position_open",
                  "entry_time": entry_time, "side": side,
-                 "real_positions": len(positions)})
+                 "real_positions": len(positions),
+                 "untracked_positions": len(untracked)})
             send_telegram(
-                f"{prefix}⛔ AUTO skipped {side} entry: a real position is already open. "
-                f"Check the account before trading again.", chat_id, args.print_only)
+                f"{prefix}⛔ AUTO skipped {side} entry: an untracked "
+                f"real position is open. Check the account before "
+                f"trading again.", chat_id, args.print_only)
             mark_seen()
-            return 0
+            continue
 
         # 2. Balance guard.
         if balance_usd < actual_risk:
-            log({"strategy": strategy, "action": "blocked", "reason": "balance_too_low",
-                 "entry_time": entry_time, "side": side, "lots": lots,
-                 "actual_risk_usd": actual_risk, "balance_usd": balance_usd})
+            log({"strategy": strategy, "action": "blocked",
+                 "reason": "balance_too_low",
+                 "entry_time": entry_time, "side": side,
+                 "lots": lots, "actual_risk_usd": actual_risk,
+                 "balance_usd": balance_usd})
             send_telegram(
-                f"{prefix}⛔ AUTO order BLOCKED — {side} {lots} lots: balance ${balance_usd:,.2f} "
-                f"is under the ${actual_risk:,.2f} risk. No order sent.",
+                f"{prefix}⛔ AUTO order BLOCKED — {side} {lots} lots: "
+                f"balance ${balance_usd:,.2f} is under the "
+                f"${actual_risk:,.2f} risk. No order sent.",
                 chat_id, args.print_only)
             mark_seen()
-            return 0
+            continue
         balance_warn = balance_usd < warn_multiple * risk_usd
 
         # 3. Risk gate (mirror entry excluded from the paper log).
@@ -813,56 +936,73 @@ def main(argv=None):
                              today=entry_time[:10])
         finally:
             Path(filtered).unlink(missing_ok=True)
-        verdict = res["results"][0]["verdict"] if res["results"] else "BLOCK"
-        reasons = res["results"][0]["reasons"] if res["results"] else ["no verdict"]
+        verdict = res["results"][0]["verdict"] if res["results"] \
+            else "BLOCK"
+        reasons = res["results"][0]["reasons"] if res["results"] \
+            else ["no verdict"]
         if verdict != "PASS":
-            log({"strategy": strategy, "action": "blocked", "reason": "risk_gate", "entry_time": entry_time,
-                 "side": side, "lots": lots, "actual_risk_usd": actual_risk,
+            log({"strategy": strategy, "action": "blocked",
+                 "reason": "risk_gate", "entry_time": entry_time,
+                 "side": side, "lots": lots,
+                 "actual_risk_usd": actual_risk,
                  "gate_reasons": reasons})
             send_telegram(
-                f"{prefix}⛔ AUTO order BLOCKED — {side} {lots} lots @ ${entry:,.2f}: "
-                + "; ".join(reasons) + ". No order sent.",
-                chat_id, args.print_only)
+                f"{prefix}⛔ AUTO order BLOCKED — {side} {lots} lots "
+                f"@ ${entry:,.2f}: " + "; ".join(reasons)
+                + ". No order sent.", chat_id, args.print_only)
             mark_seen()
-            return 0
+            continue
 
         # 4. Gate passed: place (live demo) or would-place (dry-run).
-        clamped_note = (f" (clamped to minimum 0.01 lots; target risk was ${risk_usd:,.0f})"
-                        if clamped else "")
-        warn_note = (f" Balance ${balance_usd:,.2f} is under {warn_multiple:.0f}x the "
-                     f"${risk_usd:,.0f} risk target." if balance_warn else "")
+        clamped_note = (f" (clamped to minimum 0.01 lots; target "
+                        f"risk was ${risk_usd:,.0f})" if clamped
+                        else "")
+        warn_note = (f" Balance ${balance_usd:,.2f} is under "
+                     f"{warn_multiple:.0f}x the ${risk_usd:,.0f} "
+                     f"risk target." if balance_warn else "")
         if not live:
-            log({"strategy": strategy, "action": "would_place", "entry_time": entry_time, "side": side,
-                 "instrument": INSTRUMENT, "lots": lots, "entry": entry,
-                 "stop": stop, "target": target, "actual_risk_usd": actual_risk,
-                 "target_risk_usd": risk_usd, "clamped_min_size": clamped,
+            log({"strategy": strategy, "action": "would_place",
+                 "entry_time": entry_time, "side": side,
+                 "instrument": INSTRUMENT, "lots": lots,
+                 "entry": entry, "stop": stop, "target": target,
+                 "actual_risk_usd": actual_risk,
+                 "target_risk_usd": risk_usd,
+                 "clamped_min_size": clamped,
                  "balance_usd": balance_usd, "gate": "PASS"})
             send_telegram(
-                f"{prefix}🤖 DRY-RUN would place {side} {lots} lots XAUUSD @ ~${entry:,.2f} (market) — "
-                f"SL ${stop:,.2f}, TP ${target:,.2f}. Risk ${actual_risk:,.2f} "
-                f"(target ${risk_usd:,.0f}). Gate PASS. Balance ${balance_usd:,.2f}."
+                f"{prefix}🤖 DRY-RUN would place {side} {lots} lots "
+                f"XAUUSD @ ~${entry:,.2f} (market) — "
+                f"SL ${stop:,.2f}, TP ${target:,.2f}. "
+                f"Risk ${actual_risk:,.2f} (target ${risk_usd:,.0f}). "
+                f"Gate PASS. Balance ${balance_usd:,.2f}."
                 + clamped_note + warn_note,
                 chat_id, args.print_only)
             mark_seen()
-            return 0
+            continue
 
         # Live path (demo account only -- guarded above).
         idem = f"auto-{strategy}-{entry_time}-{api_side}"
         tstate["pending_idempotency"] = idem
-        save_json(state_path, tstate)
+        save_tstate(state_path, tstate)
         status, ack = client.open_position(
             INSTRUMENT, api_side, f"{lots:.2f}",
-            stop_loss_price=fmt_price(stop), take_profit_price=fmt_price(target),
-            comment=f"auto {strategy} {side} {entry_time}", idempotency_key=idem)
-        log({"strategy": strategy, "action": "placed", "entry_time": entry_time, "side": side,
-             "lots": lots, "entry": entry, "stop": stop, "target": target,
-             "actual_risk_usd": actual_risk, "open_status": status, "ack": ack})
+            stop_loss_price=fmt_price(stop),
+            take_profit_price=fmt_price(target),
+            comment=f"auto {strategy} {side} {entry_time}",
+            idempotency_key=idem)
+        log({"strategy": strategy, "action": "placed",
+             "entry_time": entry_time, "side": side, "lots": lots,
+             "entry": entry, "stop": stop, "target": target,
+             "actual_risk_usd": actual_risk, "open_status": status,
+             "ack": ack})
         if status == 202:
             pre_ids = {str(p.get("position_id")) for p in positions}
             try:
                 s2, snap2 = client.get_snapshot()
-                new_pos = [p for p in (snap2.get("positions", []) or [])
-                           if str(p.get("position_id")) not in pre_ids]
+                new_pos = [p for p in (snap2.get("positions", [])
+                                       or [])
+                           if str(p.get("position_id"))
+                           not in pre_ids]
             except Exception:
                 new_pos = []
             fill = position_fill_price(new_pos[0]) if new_pos else None
@@ -872,100 +1012,104 @@ def main(argv=None):
                 slippage_r = round(abs(slippage) / stop_dist, 4) \
                     if stop_dist else None
             log({"strategy": strategy, "action": "fill_recorded",
-                 "entry_time": entry_time, "side": side, "lots": lots,
-                 "paper_entry": entry, "fill_price": fill,
-                 "slippage": slippage, "slippage_r": slippage_r,
+                 "entry_time": entry_time, "side": side,
+                 "lots": lots, "paper_entry": entry,
+                 "fill_price": fill, "slippage": slippage,
+                 "slippage_r": slippage_r,
                  "position_id": (str(new_pos[0].get("position_id"))
                                  if new_pos else None)})
+            open_record = None
             if new_pos:
-                tstate["open_position"] = {
+                open_record = {
                     "position_id": str(new_pos[0].get("position_id")),
                     "entry_time": entry_time, "side": side,
                     "strategy": strategy, "dir": direction,
                     "paper_entry": entry, "planned_stop": stop,
                     "planned_target": target, "lots": lots,
-                    "close_key": f"close-{strategy}-{entry_time}-{api_side}"}
+                    "close_key":
+                        f"close-{strategy}-{entry_time}-{api_side}"}
                 if fill is not None:
-                    record_fill(tstate["open_position"], fill, entry,
-                                stop_dist)
+                    record_fill(open_record, fill, entry, stop_dist)
+                tstate["open_positions"].append(open_record)
             fill_note = (f" Fill ${fill:,.2f} (slippage "
                          f"${slippage:+,.2f}, {slippage_r}R)."
                          if fill is not None else
                          " Fill price not in snapshot yet; "
                          "reconciliation will check next cycle.")
             send_telegram(
-                f"{prefix}✅ AUTO {side} {lots} lots placed (operation {ack.get('operation_id')}). "
-                f"SL ${stop:,.2f}, TP ${target:,.2f}, risk ${actual_risk:,.2f}."
-                + fill_note,
+                f"{prefix}✅ AUTO {side} {lots} lots placed "
+                f"(operation {ack.get('operation_id')}). "
+                f"SL ${stop:,.2f}, TP ${target:,.2f}, "
+                f"risk ${actual_risk:,.2f}." + fill_note,
                 chat_id, args.print_only)
-            # Slippage guard FIRST (new orders only): beyond 0.3R the
-            # plan is too distorted to keep -- close the demo
-            # position; the paper record continues unchanged and
-            # seen-entries prevents any re-entry.
-            if (new_pos and fill is not None
+            # Slippage guard FIRST (new orders only): beyond 0.3R
+            # the plan is too distorted to keep -- close THIS demo
+            # position; paper record continues, other positions
+            # untouched, seen-entries prevents any re-entry.
+            if (open_record is not None and fill is not None
                     and slippage_guard_trips(slippage, stop_dist)):
-                open_record = tstate["open_position"]
                 try:
                     cs, cack = client.close_position(
                         open_record["position_id"],
-                        idempotency_key=f"slippage-close-{strategy}-{entry_time}")
+                        idempotency_key=
+                        f"slippage-close-{strategy}-{entry_time}")
                 except Exception as e:
                     cs, cack = 0, {"exception": str(e)}
                 if cs in (200, 202):
-                    log({"action": "slippage_close", "strategy": strategy,
+                    log({"action": "slippage_close",
+                         "strategy": strategy,
                          "position_id": open_record["position_id"],
-                         "entry_time": entry_time, "paper_entry": entry,
-                         "fill_price": fill, "slippage": slippage,
+                         "entry_time": entry_time,
+                         "paper_entry": entry, "fill_price": fill,
+                         "slippage": slippage,
                          "slippage_r": slippage_r,
                          "guard_r": SLIPPAGE_GUARD_R,
                          "close_status": cs, "ack": cack})
                     send_telegram(
                         f"{prefix}⛔ Demo position closed immediately: "
-                        f"fill ${fill:,.2f} slipped ${slippage:+,.2f} "
-                        f"({slippage_r}R) from paper entry "
-                        f"${entry:,.2f}, beyond the {SLIPPAGE_GUARD_R}R "
-                        f"guard. Paper trade continues for the record; "
-                        f"its later exit alert will be labelled "
-                        f"PAPER ONLY.",
+                        f"fill ${fill:,.2f} slipped "
+                        f"${slippage:+,.2f} ({slippage_r}R) from "
+                        f"paper entry ${entry:,.2f}, beyond the "
+                        f"{SLIPPAGE_GUARD_R}R guard. Paper trade "
+                        f"continues for the record; its later exit "
+                        f"alert will be labelled PAPER ONLY.",
                         chat_id, args.print_only)
-                    tstate["demo_closed_early"] = \
-                        demo_closed_early_mark(
-                            entry_time, strategy, "slippage_guard",
-                            slippage_r=slippage_r, at=now)
-                    tstate["open_position"] = None
+                    add_marker(tstate, "demo_closed_early",
+                               demo_closed_early_mark(
+                                   entry_time, strategy,
+                                   "slippage_guard",
+                                   slippage_r=slippage_r, at=now))
+                    tstate["open_positions"].remove(open_record)
                 else:
                     log({"action": "slippage_close_failed",
                          "strategy": strategy,
                          "position_id": open_record["position_id"],
-                         "entry_time": entry_time, "paper_entry": entry,
-                         "fill_price": fill, "slippage": slippage,
+                         "entry_time": entry_time,
+                         "paper_entry": entry, "fill_price": fill,
+                         "slippage": slippage,
                          "slippage_r": slippage_r,
                          "close_status": cs, "ack": cack,
                          "note": "close retried next cycle"})
                     send_telegram(
-                        f"{prefix}⚠️ Fill slippage {slippage_r}R exceeds "
-                        f"the {SLIPPAGE_GUARD_R}R guard but the demo "
-                        f"close failed ({cs}); retrying next cycle.",
-                        chat_id, args.print_only)
+                        f"{prefix}⚠️ Fill slippage {slippage_r}R "
+                        f"exceeds the {SLIPPAGE_GUARD_R}R guard but "
+                        f"the demo close failed ({cs}); retrying "
+                        f"next cycle.", chat_id, args.print_only)
                     open_record["slippage_guard_close"] = True
-                save_json(state_path, tstate)
-            elif new_pos:
-                # Smaller slippage: re-anchor SL/TP to the fill now
-                # (same reconciliation used for existing positions;
-                # a no-op when fill matched the paper entry).
+                save_tstate(state_path, tstate)
+            elif open_record is not None:
+                # Smaller slippage: re-anchor SL/TP to the fill now.
                 handle_fill_reconciliation(
-                    client, tstate["open_position"], active, True, log,
+                    client, open_record, active, True, log,
                     lambda text: send_telegram(text, chat_id,
                                                args.print_only))
-                save_json(state_path, tstate)
+                save_tstate(state_path, tstate)
         else:
             send_telegram(
-                f"{prefix}⚠️ AUTO {side} {lots} lots NOT accepted ({status}): {ack}. No fill.",
+                f"{prefix}⚠️ AUTO {side} {lots} lots NOT accepted "
+                f"({status}): {ack}. No fill.",
                 chat_id, args.print_only)
         mark_seen()
-        return 0
-
-    print("no new paper entry to act on")
     return 0
 
 

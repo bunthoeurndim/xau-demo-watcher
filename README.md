@@ -10,15 +10,21 @@ the credentials account are the demo account.
 ## Rule (v13 + parallel Asia + Asia breakeven+lock experiment)
 
 Donchian-30 M15 breakout close, retest within 12 bars, enter at the
-retest bar's close. Stop 1.0x ATR(14), target 2.5x stop, max 20 bars,
+retest bar's close. Stop 1.0x ATR(14), target 2.5x stop, **no max
+ hold** (20-bar timeout removed 2026-12-18, Master B decision:
+exit only on stop/target, plus Asia breakeven+lock; a position may
+stay open across sessions/weekend), **multi-position entries**
+(2026-12-18, Master B: any eligible setup may enter while other
+trades are open — same or other strategy — subject to max 3
+entries/day combined and $300 realised daily loss; open risk can
+therefore reach 3x$100 across days),
 $100 risk/trade, lots floored (never rounded up). USD-bias filter:
 only trade with the dollar trend (EUR/USD daily close vs 10-day MA,
 prior-day read from the demo Exness feed; longs only when EUR/USD
 above its MA, shorts only when below).
 
-Two parallel strategies, same rule, separate tagged tracking, one
-shared position slot, combined daily caps (max 3 entries/day, $300
-daily loss): **PRIME** entries 18:00–24:00 Mon–Fri Asia/Phnom_Penh
+Two parallel strategies, same rule, separate tagged tracking,
+combined daily caps (max 3 entries/day, $300 daily loss): **PRIME** entries 18:00–24:00 Mon–Fri Asia/Phnom_Penh
 (original rule, the real-money gate strategy, claims breakouts
 first) and **ASIA** entries 07:00–16:00 (experiment, thin
 out-of-sample backtest; judged on its own record). Prime backtest:
@@ -28,7 +34,7 @@ out-of-sample backtest; judged on its own record). Prime backtest:
 **Asia breakeven+lock experiment** (approved 2026-12-14, first
 session 2026-12-15, ASIA ONLY — Prime never arms): when a closed
 bar's extreme reaches +2R, the Asia stop moves to entry +0.2R from
-the next bar (target/max-hold unchanged; both-touch bar = stop
+the next bar (target unchanged, no max hold; both-touch bar = stop
 first). Backtest Asia +45.7R vs +39.6R but in-sample margin 0.1R
 and the same rule fails Prime, so it is an experiment, not proven.
 After a `breakeven_lock` exit the trade is shadow-tracked under the
@@ -118,7 +124,7 @@ degrades to `false`/`0`/`null` and never breaks `/health`.
 | `ws_events.py` | Server Events WebSocket instant TP/SL alerts (v1.1.9): stdlib RFC 6455 client, DEMO-only, fail-open; dedupe marker `demo_exit_notified` in trader state suppresses the duplicate 15-min paper exit alert. Health: `ws_connected`, `ws_last_event_at`. |
 | `exness_client.py` | Exness API client (Ed25519 signing, GET retry x3, writes never retried). |
 | `telegram.py` | Direct `api.telegram.org/bot<token>/sendMessage` + `sendPhoto` sender. |
-| `risk_gate/check.py` + `risk_gate/gate_config.json` | Pre-trade risk gate ($100 risk, $2 min stop, 1:2 RR, one position, prime hours, max 3/day, $300 daily loss cap). |
+| `risk_gate/check.py` + `risk_gate/gate_config.json` | Pre-trade risk gate ($100 risk, $2 min stop, 1:2 RR, multi-position, prime hours, max 3/day, $300 daily loss cap). |
 | `config_demo.json` | Demo config (account 30000281018, USD, $100 risk, mode live). |
 | `sync.py` | State-sync snapshot/push/pull for the VM fallback. |
 | `watchdog.py` | VM-side fallback watchdog (lightweight, no LLM). |
@@ -201,7 +207,7 @@ VM-fallback.
 
 **How the VM knows the phone is down.** The phone daemon's
 `/health` reports `last_run`, `last_successful_run`, `last_bar`,
-`pending` / `active` (booleans), plus `state_version` (sha256 of
+`pending` / `active` (booleans) and `active_count` (open trades, multi-position), plus `state_version` (sha256 of
 `demo_state.json`) and `state_updated_at` (state-file mtime). An
 external check can tell it is stale from those fields alone. It
 also reports chart-snapshot utilization (`chart_key_present`,
@@ -276,7 +282,7 @@ VM-takeover → phone-recovery hand-back in a dry run before cutover.
 - Writes (orders) are never retried; reads retry x3 (5s/10s).
 - Telegram sends are direct; the token is never printed or logged.
 - The risk gate runs in-process on every demo order, same rules as
-  the VM (`$100` risk, `$2` min stop, 1:2 RR, one position, prime
+  the VM (`$100` risk, `$2` min stop, 1:2 RR, multi-position, prime
   hours, max 3/day, `$300` daily loss cap).
 
 ## Tests

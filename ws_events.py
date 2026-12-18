@@ -6,7 +6,9 @@ TP/SL close only at the next 15-minute candle check, the daemon
 holds a signed WebSocket to the demo account's Server Events
 stream (``/v1/server-events/accounts/{id}/ws/events`` on the
 account Access Point host), subscribes to ``transactions``, and
-alerts within seconds when the tracked demo position closes.
+alerts within seconds when a tracked demo position closes
+(multi-position since 2026-12-18: every tracked position is
+matched by position_id, markers are per trade).
 
 The phone image carries only ``cryptography`` (see
 requirements.txt) -- no websocket-client -- so this module is a
@@ -19,11 +21,13 @@ DEMO ONLY: the listener refuses any account but the demo account
 the trader guards on. Fail-open everywhere: a dead socket never
 blocks the 15-minute loop or trading; the candle check remains
 the backup exit path. Dedupe: a successful instant alert records
-``demo_exit_notified`` in the trader state file, and the watcher
+per-trade ``demo_exit_notified_marks`` in the trader state file
+(legacy single ``demo_exit_notified`` mirrored), and the watcher
 suppresses its paper exit text/photo for that entry (the paper
 exit is still logged). If the paper exit fires first, the trader
-clears ``open_position`` and this listener finds nothing tracked,
-so no duplicate instant alert is sent either.
+removes that position from ``open_positions`` and this listener
+finds nothing tracked for it, so no duplicate instant alert is
+sent either.
 """
 import base64
 import hashlib
@@ -402,21 +406,50 @@ def _append_auto_log(event):
         pass
 
 
+def _tracked_positions(tstate):
+    """Tracked demo positions list, migrating the legacy single
+    open_position dict."""
+    positions = tstate.get("open_positions")
+    if not isinstance(positions, list):
+        positions = []
+    positions = [p for p in positions if isinstance(p, dict)
+                 and p.get("position_id")]
+    legacy = tstate.get("open_position")
+    if isinstance(legacy, dict) and legacy.get("position_id") \
+            and legacy not in positions:
+        positions.append(legacy)
+    return positions
+
+
+def _notified_marks(tstate):
+    marks = tstate.get("demo_exit_notified_marks")
+    if not isinstance(marks, dict):
+        marks = {}
+    legacy = tstate.get("demo_exit_notified")
+    if isinstance(legacy, dict) and legacy.get("entry_time"):
+        marks.setdefault(
+            f"{legacy.get('strategy', 'prime')}|"
+            f"{legacy['entry_time']}", legacy)
+    return marks
+
+
 def demo_exit_notified(entry_time, strategy):
     """True when the WS instant alert already covered this entry
     (watcher uses this to suppress its duplicate paper exit)."""
     tstate = _load_json(trader_state_path(), {})
-    mark = tstate.get("demo_exit_notified") or {}
-    return (str(mark.get("entry_time")) == str(entry_time)
-            and str(mark.get("strategy", "prime")) == str(strategy))
+    return any(str(m.get("entry_time")) == str(entry_time)
+               and str(m.get("strategy", "prime")) == str(strategy)
+               for m in _notified_marks(tstate).values()
+               if isinstance(m, dict))
 
 
 def handle_close_event(payload, chat_id, now=None, send_fn=None,
                        photo_fn=None, state_path=None):
-    """If payload closes the tracked demo position, send the
-    instant exit alert + chart and record the dedupe marker.
-    Returns True when an alert was sent. Fail-open: any problem
-    returns False and the 15-minute path remains the backup."""
+    """If payload closes any tracked demo position(s), send the
+    instant exit alert + chart for each and record per-trade
+    dedupe markers. Returns True when at least one alert was
+    sent. Fail-open: any problem returns False and the
+    15-minute path remains the backup."""
     now = now or datetime.now(tz=PP)
     send = send_fn or (lambda text: send_telegram(text,
                                                   chat_id=chat_id))
@@ -424,39 +457,61 @@ def handle_close_event(payload, chat_id, now=None, send_fn=None,
     try:
         path = Path(state_path) if state_path else trader_state_path()
         tstate = _load_json(path, {})
-        open_pos = tstate.get("open_position")
-        if not isinstance(open_pos, dict) or not open_pos.get(
-                "position_id"):
+        positions = _tracked_positions(tstate)
+        if not positions:
             return False
-        strategy = str(open_pos.get("strategy", "prime"))
-        entry_time = open_pos.get("entry_time")
-        mark = tstate.get("demo_exit_notified") or {}
-        if (str(mark.get("entry_time")) == str(entry_time)
-                and str(mark.get("strategy", "prime")) == strategy):
-            return False  # already alerted for this entry
         kind = event_kind(payload)
+        candidates = []  # (open_pos, info, via)
         if kind == "trading_state_snapshot":
             ids = snapshot_position_ids(payload)
-            if ids is None or str(open_pos["position_id"]) in ids:
+            if ids is None:
                 return False
-            info = {"close_price": None, "profit": None}
-            via = "snapshot_absent"
+            for open_pos in positions:
+                if str(open_pos["position_id"]) not in ids:
+                    candidates.append(
+                        (open_pos,
+                         {"close_price": None, "profit": None},
+                         "snapshot_absent"))
         elif kind in (None, "transaction_event"):
-            info = close_info(payload, open_pos["position_id"])
-            if info is None:
-                return False
-            via = "transaction_event"
+            for open_pos in positions:
+                info = close_info(payload, open_pos["position_id"])
+                if info is not None:
+                    candidates.append(
+                        (open_pos, info, "transaction_event"))
         else:
             return False
+        sent_any = False
+        for open_pos, info, via in candidates:
+            if _alert_one_close(open_pos, info, via, tstate, path,
+                                now, send, photo, chat_id):
+                sent_any = True
+        return sent_any
+    except Exception as e:
+        _log(f"ws close handling failed (non-fatal): "
+             f"{type(e).__name__}: {e}")
+        return False
+
+
+def _alert_one_close(open_pos, info, via, tstate, path, now,
+                     send, photo, chat_id=None):
+    """Instant exit alert for ONE tracked position. Returns True
+    when sent (or already notified)."""
+    try:
+        strategy = str(open_pos.get("strategy", "prime"))
+        entry_time = open_pos.get("entry_time")
+        marks = _notified_marks(tstate)
+        if any(str(m.get("entry_time")) == str(entry_time)
+               and str(m.get("strategy", "prime")) == strategy
+               for m in marks.values() if isinstance(m, dict)):
+            return False  # already alerted for this entry
 
         # Paper trade levels (for outcome/R/chart); fall back to
         # the trader's planned levels when paper state moved on.
         paper = watcher.load_state()
-        active = (paper.get("strategies", {}).get(strategy, {})
-                  .get("active"))
-        if not (isinstance(active, dict)
-                and str(active.get("entry_time")) == str(entry_time)):
-            active = None
+        slot = paper.get("strategies", {}).get(strategy, {})
+        active = next(
+            (a for a in watcher.slot_actives(slot)
+             if str(a.get("entry_time")) == str(entry_time)), None)
         direction = int(open_pos.get("dir")
                         or (active or {}).get("dir") or 1)
         side = open_pos.get("side") or (
@@ -502,7 +557,8 @@ def handle_close_event(payload, chat_id, now=None, send_fn=None,
                   "breakeven_lock": "locked profit exit",
                   "closed": "position closed"}[outcome]
         prefix = STRATEGY_PREFIX.get(strategy, "")
-        lines = [f"{prefix}{icon} EXIT — {side} closed (DEMO) ⚡",
+        lines = [f"{prefix}{icon} EXIT — {side} closed (DEMO) ⚡ "
+                 f"· entry {str(entry_time)[11:16]}",
                  f"Reason: {reason} — instant Exness update "
                  f"{now:%H:%M:%S}"]
         if close_price is not None:
@@ -516,11 +572,15 @@ def handle_close_event(payload, chat_id, now=None, send_fn=None,
         # Dedupe marker BEFORE the photo: a photo failure must
         # never re-alert, and the watcher must see the marker
         # before its next 15-minute exit check.
-        tstate["demo_exit_notified"] = {
+        mark = {
             "entry_time": entry_time, "strategy": strategy,
             "position_id": str(open_pos["position_id"]),
             "outcome": outcome, "close_price": close_price,
             "at": now.isoformat(timespec="seconds"), "via": via}
+        marks = _notified_marks(tstate)
+        marks[f"{strategy}|{entry_time}"] = mark
+        tstate["demo_exit_notified_marks"] = marks
+        tstate["demo_exit_notified"] = mark  # legacy mirror
         _save_json(path, tstate)
         _append_auto_log({
             "action": "ws_exit_detected", "strategy": strategy,

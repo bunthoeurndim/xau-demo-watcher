@@ -79,12 +79,15 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.1.11-homedroid"
+VERSION = "1.1.13-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
-          "strategies": {"prime": {"pending": None, "active": None},
-                         "asia": {"pending": None, "active": None}},
+          "strategies": {"prime": {"pending": None, "active": None,
+                                   "active_count": 0},
+                         "asia": {"pending": None, "active": None,
+                                  "active_count": 0}},
+          "active_count": 0,
           "state_version": None, "state_updated_at": None,
           "digest_date": None,
           "mode": "live", "version": VERSION,
@@ -125,8 +128,13 @@ def read_state_for_health():
         STATUS["last_bar"] = s.get("last_bar")
         STATUS["strategies"] = {
             tag: {"pending": bool(s["strategies"][tag].get("pending")),
-                  "active": bool(s["strategies"][tag].get("active"))}
+                  "active": bool(watcher.slot_actives(
+                      s["strategies"][tag])),
+                  "active_count": len(watcher.slot_actives(
+                      s["strategies"][tag]))}
             for tag in watcher.STRATEGY_ORDER}
+        STATUS["active_count"] = sum(
+            v["active_count"] for v in STATUS["strategies"].values())
         # Top-level booleans kept for the watchdog: any strategy.
         STATUS["pending"] = any(v["pending"]
                                 for v in STATUS["strategies"].values())
@@ -466,22 +474,32 @@ def _session_events(tag, session_date):
     return out
 
 
-def _open_trade(tag, session_date):
-    """The strategy's still-open trade from watcher state, if it
-    was entered in this session's recap window, else None."""
+def _open_trades(tag, session_date):
+    """The strategy's still-open trades from watcher state entered
+    in this session's recap window (multi-position: possibly
+    several)."""
     try:
-        active = (watcher.load_state().get("strategies", {})
-                  .get(tag, {}).get("active"))
+        slot = (watcher.load_state().get("strategies", {})
+                .get(tag, {}))
+        actives = watcher.slot_actives(slot)
     except Exception:
-        return None
-    if not isinstance(active, dict):
-        return None
-    try:
-        entered = watcher.parse_dt(active["entry_time"])
-    except Exception:
-        return None
+        return []
     start, end = _session_window(tag, session_date)
-    return active if start <= entered < end else None
+    out = []
+    for active in actives:
+        try:
+            entered = watcher.parse_dt(active["entry_time"])
+        except Exception:
+            continue
+        if start <= entered < end:
+            out.append(active)
+    return out
+
+
+def _open_trade(tag, session_date):
+    """First still-open trade in the window, or None (compat)."""
+    trades = _open_trades(tag, session_date)
+    return trades[0] if trades else None
 
 
 def session_recap_text(tag, session_date):
@@ -525,7 +543,9 @@ def session_recap_text(tag, session_date):
         return f"{header}\n{line}"
 
     reason_labels = {"usd_bias": "dollar filter",
-                     "slot_occupied": "slot occupied"}
+                     "slot_occupied": "slot occupied",
+                     "daily_cap": "daily cap (3/day)",
+                     "daily_loss_cap": "daily loss cap"}
     reason_counts = {}
     for ev in blocked:
         r = reason_labels.get(ev.get("reason"), ev.get("reason")
@@ -548,6 +568,8 @@ def session_recap_text(tag, session_date):
         counts += f" · Still waiting at session end: {unresolved}"
     lines = [header, counts]
 
+    # "timeout" label kept for historical exits only -- the
+    # 20-bar max hold was removed 2026-12-18 (Master B).
     outcome_words = {"target": "target hit", "stop": "stop hit",
                      "breakeven_lock": "locked profit",
                      "timeout": "time up"}
@@ -577,21 +599,21 @@ def session_recap_text(tag, session_date):
             f"{outcome_words.get(ev.get('outcome'), ev.get('outcome'))}, "
             f"{ev.get('net_R', 0):+.2f}R ({ev.get('pnl_usd', 0):+d}$)"
             f"{paper_note}")
-    open_trade = _open_trade(tag, session_date)
-    open_entry_time = (open_trade.get("entry_time")
-                       if open_trade else None)
+    open_trades = _open_trades(tag, session_date)
+    open_entry_times = {t.get("entry_time") for t in open_trades}
     after_session = False
     for ev in entries:
         if ev.get("time") in closed_entry_times:
             continue
-        if ev.get("time") == open_entry_time:
+        if ev.get("time") in open_entry_times:
             continue
         after_session = True
         lines.append(
             f"• {ev.get('side', '?')} {ev['_t']:%H:%M} @ "
             f"${ev.get('entry', 0):,.2f} → result after session end "
             "(see exit alert), not in net")
-    if open_trade:
+    for open_trade in open_trades:
+        open_entry_time = open_trade.get("entry_time")
         side = "LONG" if open_trade.get("dir") == 1 else "SHORT"
         try:
             entry_hhmm = (f"{watcher.parse_dt(open_entry_time):%H:%M}")
@@ -619,7 +641,7 @@ def session_recap_text(tag, session_date):
         net = f"Net: {net_r:+.2f}R ({net_usd:+d}$)"
     if not entries and not exits:
         net += " — no trade taken"
-    elif open_trade and not exits:
+    elif open_trades and not exits:
         net += " — trade still open"
     elif after_session and not exits:
         net += " — result after session end"
@@ -636,9 +658,7 @@ def _day_trades(session_date):
     events, open_trades = [], []
     for tag in watcher.STRATEGY_ORDER:
         events.extend(_session_events(tag, session_date))
-        open_trade = _open_trade(tag, session_date)
-        if open_trade:
-            open_trades.append(open_trade)
+        open_trades.extend(_open_trades(tag, session_date))
     return events, open_trades
 
 

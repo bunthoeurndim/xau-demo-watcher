@@ -5,7 +5,9 @@ Stdlib-only port of the VM watcher -- no pandas, so the phone build
 stays light. Rule logic is IDENTICAL to the original:
   Donchian 30-bar breakout close, wait up to 12 bars for a pullback to
   the breakout level, enter at that bar's close. Stop 1.0x ATR(14),
-  target 2.5x stop, max 20 bars. $100 risk/trade. Lots floored (never
+  target 2.5x stop, NO max hold (20-bar timeout removed
+  2026-12-18, Master B decision: exit only on stop/target, plus
+  Asia breakeven+lock). $100 risk/trade. Lots floored (never
   rounded up).
   v13 USD-bias filter: entries only WITH the dollar trend (EUR/USD
   daily close vs 10-day MA, prior-day read from the demo account's
@@ -14,8 +16,11 @@ stays light. Rule logic is IDENTICAL to the original:
   Two parallel strategies (2026-12-11): PRIME entries 18:00-24:00
   Asia/Phnom_Penh (original rule, unchanged, the gate strategy) and
   ASIA entries 07:00-16:00 (same rule, separate tracking, experiment
-  that must prove itself). Prime claims breakouts first; one shared
-  position slot; every alert/log/journal event is strategy-tagged.
+  that must prove itself). Prime claims breakouts first; multi-
+  position entries (2026-12-18, Master B: any eligible setup may
+  enter while other trades are open, max 3 entries/day combined,
+  $300 realised daily loss cap); every alert/log/journal event is
+  strategy-tagged.
   Asia breakeven+lock experiment (2026-12-14, Naomi approved, first
   session 2026-12-15): ASIA only -- when a closed bar's extreme
   reaches +2R, the stop moves to entry +0.2R from the next bar
@@ -82,7 +87,6 @@ RISK_USD = 100
 LOOKBACK = 30
 RETEST_WINDOW = 12
 TARGET_MULT = 2.5
-MAX_BARS = 20
 COST = 0.30
 USD_MA = 10
 DEMO_ACCOUNT_ID = "30000281018"
@@ -94,8 +98,10 @@ DEMO_ACCOUNT_ID = "30000281018"
 # an experiment that must prove itself (backtest +39.6R/150 trades
 # but out-of-sample ~breakeven; see bot_memory.json). Prime claims a
 # breakout first whenever its retest window can reach prime; Asia
-# only claims breakouts Prime did not. One shared position slot and
-# combined daily caps across both (caps enforced in the trader/gate).
+# only claims breakouts Prime did not. Multi-position entries
+# (2026-12-18, Master B): any eligible setup may enter while other
+# trades are open, subject to combined caps -- max 3 entries/day
+# and $300 realised daily loss (enforced here and in the gate).
 STRATEGIES = {
     "prime": {"tag": "prime", "label": "PRIME", "prefix": "🟢 PRIME · ",
                "start_h": 18, "end_h": 24, "session_name": "prime",
@@ -115,6 +121,8 @@ STRATEGY_ORDER = ("prime", "asia")  # Prime has claim/entry priority
 BE_STRATEGY = "asia"
 BE_TRIGGER_R = 2.0
 BE_LOCK_R = 0.2
+MAX_ENTRIES_PER_DAY = 3
+MAX_DAILY_LOSS_USD = 300
 
 
 def state_path():
@@ -139,15 +147,7 @@ def demo_exit_notified(entry_time, strategy):
     written by ws_events.py). The paper exit is still logged;
     only its duplicate Telegram text/photo is suppressed.
     Fail-open: any read problem means not notified."""
-    try:
-        with open(data_dir() / "trader_state_demo.json") as f:
-            mark = (json.load(f) or {}).get(
-                "demo_exit_notified") or {}
-        return (str(mark.get("entry_time")) == str(entry_time)
-                and str(mark.get("strategy", "prime"))
-                == str(strategy))
-    except Exception:
-        return False
+    return demo_exit_notified_mark(entry_time, strategy) is not None
 
 
 def _trader_state_mark(key, entry_time, strategy):
@@ -155,11 +155,26 @@ def _trader_state_mark(key, entry_time, strategy):
     Fail-open: any read problem means no marker."""
     try:
         with open(data_dir() / "trader_state_demo.json") as f:
-            mark = (json.load(f) or {}).get(key) or {}
-        if (str(mark.get("entry_time")) == str(entry_time)
-                and str(mark.get("strategy", "prime"))
-                == str(strategy)):
-            return mark
+            tstate = json.load(f) or {}
+        # Multi-position (2026-12-18): markers live in a per-trade
+        # dict "<key>_marks"; the legacy single "<key>" dict is
+        # still honoured so a pre-upgrade marker keeps working.
+        candidates = []
+        marks = tstate.get(key + "_marks")
+        if isinstance(marks, dict):
+            candidates.extend(m for m in marks.values()
+                              if isinstance(m, dict))
+        elif isinstance(marks, list):
+            candidates.extend(m for m in marks
+                              if isinstance(m, dict))
+        legacy = tstate.get(key)
+        if isinstance(legacy, dict):
+            candidates.append(legacy)
+        for mark in candidates:
+            if (str(mark.get("entry_time")) == str(entry_time)
+                    and str(mark.get("strategy", "prime"))
+                    == str(strategy)):
+                return mark
     except Exception:
         pass
     return None
@@ -1152,19 +1167,21 @@ def window_reaches_session(t, strat):
 
 def empty_state():
     return {"last_bar": None,
-            "strategies": {tag: {"pending": None, "active": None}
+            "strategies": {tag: {"pending": None, "active": []}
                            for tag in STRATEGY_ORDER},
             # Shadow counterfactuals (Asia breakeven+lock experiment):
             # trades exited at the lock, still tracked under the old
-            # fixed exit until shadow target/stop/timeout.
+            # fixed exit until shadow target/stop (no timeout).
             "shadow": []}
 
 
 def normalize_state(state):
     """Coerce any historical state shape to the current one, in place:
-    {last_bar, strategies: {prime: {pending, active},
-                            asia: {pending, active}},
-     shadow: [...]}.
+    {last_bar, strategies: {prime: {pending, active: [...]},
+                            asia: {pending, active: [...]}},
+     shadow: [...]}. "active" is a LIST of open trades (multi-
+    position, 2026-12-18); a legacy single dict migrates to a
+    one-item list, None to [].
     Old-format {last_bar, pending, active} maps pending/active to
     Prime (Asia empty), so a live Prime pending/active survives the
     redeploy. A pre-experiment state has no "shadow" list and its
@@ -1190,12 +1207,22 @@ def normalize_state(state):
         if not isinstance(s, dict):
             s = {}
         pending, active = s.get("pending"), s.get("active")
-        for slot in (pending, active):
-            if isinstance(slot, dict):
-                slot.setdefault("strategy", tag)
-        if tag == BE_STRATEGY and isinstance(active, dict):
-            active.setdefault("be_armed", False)
-            active.setdefault("be_stop", None)
+        if not isinstance(pending, dict):
+            pending = None
+        if isinstance(active, dict):
+            active = [active]
+        elif isinstance(active, list):
+            active = [a for a in active if isinstance(a, dict)]
+        else:
+            active = []
+        if isinstance(pending, dict):
+            pending.setdefault("strategy", tag)
+        for trade in active:
+            trade.setdefault("strategy", tag)
+            trade.setdefault("bars_held", 0)
+            if tag == BE_STRATEGY:
+                trade.setdefault("be_armed", False)
+                trade.setdefault("be_stop", None)
         # Reuse the slot dicts so references held by callers stay live.
         s["pending"], s["active"] = pending, active
         out[tag] = s
@@ -1205,6 +1232,44 @@ def normalize_state(state):
     state["strategies"] = out
     state["shadow"] = shadow
     return state
+
+
+def slot_actives(slot):
+    """Open trades list for a strategy slot (tolerates legacy
+    single-dict / None shapes without mutating)."""
+    active = (slot or {}).get("active")
+    if isinstance(active, list):
+        return [a for a in active if isinstance(a, dict)]
+    if isinstance(active, dict):
+        return [active]
+    return []
+
+
+def all_actives(state):
+    """Every open trade across both strategies."""
+    out = []
+    for tag in STRATEGY_ORDER:
+        out.extend(slot_actives(
+            state.get("strategies", {}).get(tag, {})))
+    return out
+
+
+def daily_caps_status(t):
+    """(entries_today, realised_pnl_today) from the paper log for
+    t's calendar day, both strategies combined. Fail-open: an
+    unreadable log counts as 0 / $0 (the trader gate re-checks)."""
+    entries, pnl = 0, 0
+    try:
+        for ev in load_events():
+            if ev["_t"].date() != t.date():
+                continue
+            if ev.get("type") == "entry":
+                entries += 1
+            elif ev.get("type") == "exit":
+                pnl += ev.get("pnl_usd", 0) or 0
+    except Exception:
+        pass
+    return entries, pnl
 
 
 def load_state():
@@ -1402,8 +1467,7 @@ def demo_digest_text(state):
         L.append("💰 Balance: n/a (snapshot failed)")
     open_lines = []
     for tag in STRATEGY_ORDER:
-        active = state["strategies"][tag].get("active")
-        if active:
+        for active in slot_actives(state["strategies"][tag]):
             side = "LONG" if active["dir"] == 1 else "SHORT"
             eff_stop = (active.get("be_stop")
                         if active.get("be_armed") and active.get("be_stop")
@@ -1412,7 +1476,9 @@ def demo_digest_text(state):
             if demo_closed_early(active.get("entry_time"), tag):
                 lock_note += " · 📄 paper-only (demo closed early)"
             open_lines.append(
-                f"{STRATEGIES[tag]['prefix']}{side} ${active['entry']:,.2f} "
+                f"{STRATEGIES[tag]['prefix']}{side} "
+                f"{str(active.get('entry_time', ''))[11:16]} "
+                f"${active['entry']:,.2f} "
                 f"(SL ${eff_stop:,.2f} · TP ${active['target']:,.2f} · "
                 f"{active.get('bars_held', 0)} bars held{lock_note})")
     L.append("📌 Open: " + (" · ".join(open_lines) if open_lines else "none"))
@@ -1519,16 +1585,14 @@ def demo_digest_charts(state, now=None):
                 events.append(ev)
         open_trades = []
         for tag in STRATEGY_ORDER:
-            active = state["strategies"][tag].get("active")
-            if not isinstance(active, dict):
-                continue
-            try:
-                entered = parse_dt(active["entry_time"])
-            except Exception:
-                continue
-            lo, hi = windows[tag]
-            if lo <= entered < hi:
-                open_trades.append(active)
+            for active in slot_actives(state["strategies"][tag]):
+                try:
+                    entered = parse_dt(active["entry_time"])
+                except Exception:
+                    continue
+                lo, hi = windows[tag]
+                if lo <= entered < hi:
+                    open_trades.append(active)
         trades = chart_trades_from_events(events, open_trades)
         for ev in events:
             if ev.get("type") == "exit":
@@ -1596,8 +1660,9 @@ def _log_shadow_exit(shadow, t, outcome, exit_price):
 
 
 def _check_shadows(state, row):
-    """Advance Asia shadow counterfactuals one bar: original stop,
-    2.5R target, 20-bar timeout from the original entry, stop first
+    """Advance Asia shadow counterfactuals one bar: original stop
+    and 2.5R target, NO timeout (mirrors the current rule without
+    the lock; 20-bar timeout removed 2026-12-18), stop first
     on a both-touch bar (baseline semantics). Shadows never affect
     the slot, caps, pending/active, or Telegram. Called BEFORE the
     exit checks so a shadow spawned by this bar's breakeven_lock
@@ -1618,22 +1683,27 @@ def _check_shadows(state, row):
             _log_shadow_exit(sh, t, "stop", sh["stop"])
         elif hit_tgt:
             _log_shadow_exit(sh, t, "target", sh["target"])
-        elif sh["bars_held"] >= MAX_BARS:
-            _log_shadow_exit(sh, t, "timeout", float(row["close"]))
         else:
             remaining.append(sh)
     state["shadow"] = remaining
 
 
 def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
-    """Exit check for one strategy's active trade on this bar.
+    """Exit checks for ALL of one strategy's open trades on this
+    bar (multi-position, 2026-12-18). Each trade is independent:
+    its own stop/target, Asia BE+lock arming per trade."""
+    for a in list(slot_actives(slot)):
+        _check_one_exit(tag, strat, slot, a, row, chat_id,
+                        dry_run, now, state=state)
+
+
+def _check_one_exit(tag, strat, slot, a, row, chat_id, dry_run,
+                    now, state=None):
+    """Exit check for ONE open trade on this bar.
     Asia only: breakeven+lock experiment -- exit checks use the stop
     in force at bar start (the lock stop once armed, effective from
     the bar after arming); arming (+2R wick) is evaluated only when
     no exit occurred this bar. Prime path is unchanged."""
-    a = slot.get("active")
-    if not a:
-        return
     t = row["time"]
     direction = a["dir"]
     armed = bool(tag == BE_STRATEGY and a.get("be_armed")
@@ -1653,8 +1723,6 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
         exit_price = stop
     elif hit_tgt:
         outcome, exit_price = "target", target
-    elif a["bars_held"] >= MAX_BARS:
-        outcome, exit_price = "timeout", float(row["close"])
     if not outcome:
         # No exit: Asia breakeven+lock arming (wick reaches +2R).
         if tag == BE_STRATEGY and not a.get("be_armed"):
@@ -1703,10 +1771,10 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
     pnl = round(net_r * RISK_USD)
     side = "LONG" if direction == 1 else "SHORT"
     icon = {"target": "🎯", "stop": "🛑",
-            "breakeven_lock": "🔒"}.get(outcome, "⏱️")
+            "breakeven_lock": "🔒"}[outcome]
     reason = {"target": "target hit", "stop": "stop hit",
-              "breakeven_lock": "locked profit exit (breakeven+lock)",
-              "timeout": "time up (max hold)"}[outcome]
+              "breakeven_lock":
+              "locked profit exit (breakeven+lock)"}[outcome]
     # Paper-only labelling (v1.1.11): demo already closed early
     # (slippage guard) while paper ran on -> say so loudly, with
     # the demo close time/reason. WS-notified exits keep the
@@ -1769,7 +1837,10 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
                          exit_event["demo_closed_early"]}
                     if early else {}),
                  "ctx": a.get("ctx")})
-    slot["active"] = None
+    if isinstance(slot.get("active"), list) and a in slot["active"]:
+        slot["active"].remove(a)
+    elif slot.get("active") is a:
+        slot["active"] = []
     if outcome == "breakeven_lock" and state is not None:
         # Shadow counterfactual: what the old fixed exit would have
         # done on the same entry. Tracked in state (survives
@@ -1779,18 +1850,15 @@ def _check_exit(tag, strat, slot, row, chat_id, dry_run, now, state=None):
                   "target": a["target"], "stop_dist": a["stop_dist"],
                   "entry_time": a["entry_time"],
                   "bars_held": a["bars_held"], "ctx": a.get("ctx")}
-        if a["bars_held"] >= MAX_BARS:
-            # Baseline would have timed out on this same bar.
-            _log_shadow_exit(shadow, t, "timeout", float(row["close"]))
-        else:
-            state.setdefault("shadow", []).append(shadow)
+        state.setdefault("shadow", []).append(shadow)
 
 
 def _resolve_pending(tag, strat, slot, state, row, k, feats,
                      chat_id, dry_run, now, live_batch=False):
     """Retest resolution for one strategy's pending setup on this bar:
     entry, no-trade (outside session / stop too small / dollar filter
-    / shared slot occupied), expiry, or mid-window progress note."""
+    / daily caps), expiry, or mid-window progress note. Open trades
+    never block entry (multi-position, 2026-12-18)."""
     p = slot.get("pending")
     if not p:
         return
@@ -1854,29 +1922,39 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
                    t, chat_id, dry_run, now)
             slot["pending"] = None
             return
-        # Shared one-position slot: the other strategy's active trade
-        # blocks this entry (exits were processed first this bar, so
-        # a same-bar exit has already freed the slot).
-        blocker = next((o for o in STRATEGY_ORDER
-                        if o != tag
-                        and state["strategies"][o].get("active")), None)
-        if blocker:
+        # Multi-position (2026-12-18, Master B): open trades never
+        # block an eligible entry. Combined caps do: max 3 entries
+        # per calendar day and $300 realised daily loss, both
+        # strategies together (paper log; gate re-checks for demo).
+        entries_today, pnl_today = daily_caps_status(t)
+        cap_reason = None
+        if entries_today >= MAX_ENTRIES_PER_DAY:
+            cap_reason = ("daily_cap",
+                          f"daily cap — already {entries_today} "
+                          f"trades today (max "
+                          f"{MAX_ENTRIES_PER_DAY}/day)")
+        elif pnl_today <= -MAX_DAILY_LOSS_USD:
+            cap_reason = ("daily_loss_cap",
+                          f"daily loss cap — today is already "
+                          f"${pnl_today:+,d} (cap "
+                          f"-${MAX_DAILY_LOSS_USD})")
+        if cap_reason:
+            reason, reason_text = cap_reason
             log_event({"type": "blocked", "strategy": tag,
                        "time": fmt_dt(t), "side": side,
-                       "reason": "slot_occupied", "blocker": blocker,
+                       "reason": reason,
                        "entry": round(entry, 2), "level": p["level"]})
             ctx = feats.context(k, direction, disp_atr=p.get("disp_atr"))
             log_journal({"type": "block", "strategy": tag,
                          "time": fmt_dt(t), "side": side,
-                         "reason": "slot_occupied", "blocker": blocker,
+                         "reason": reason,
                          "entry": round(entry, 2), "level": p["level"],
                          "ctx": ctx})
             _alert(strat,
                    f"⛔ NO TRADE — {side} blocked (DEMO)\n"
                    f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
                    f"(candle {candle_no} of {RETEST_WINDOW})\n"
-                   f"Reason: blocked — {STRATEGIES[blocker]['label']} "
-                   f"position open (one shared position slot).",
+                   f"Reason: {reason_text}.",
                    t, chat_id, dry_run, now)
             slot["pending"] = None
             return
@@ -1886,7 +1964,7 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
         # Perception only: FVG/OB touch at the retest bar, displacement
         # from the breakout bar (stored in pending).
         ctx = feats.context(k, direction, disp_atr=p.get("disp_atr"))
-        slot["active"] = {"dir": direction, "strategy": tag,
+        new_trade = {"dir": direction, "strategy": tag,
                           "entry": round(entry, 2),
                           "stop": round(stop, 2),
                           "target": round(target, 2),
@@ -1898,21 +1976,28 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
         if tag == BE_STRATEGY:
             # Asia breakeven+lock experiment state (Prime active
             # dicts gain no new fields).
-            slot["active"]["be_armed"] = False
-            slot["active"]["be_stop"] = None
+            new_trade["be_armed"] = False
+            new_trade["be_stop"] = None
+        if not isinstance(slot.get("active"), list):
+            slot["active"] = slot_actives(slot)
+        slot["active"].append(new_trade)
         text = (f"🧪 ENTRY — {side} (DEMO)\n"
                 f"Touched ${p['level']:,.2f} on the {t:%H:%M} candle "
                 f"(candle {candle_no} of {RETEST_WINDOW})\n"
                 f"Entry price: ${entry:,.2f} (that candle's close)\n"
                 f"Stop ${stop:,.2f} · Target ${target:,.2f} · "
                 f"Size ~{lots} lots (${RISK_USD} risk)\n"
-                f"Max hold {MAX_BARS} candles\n"
+                f"No time limit · exit on stop/target · "
+                f"open trades now: {len(all_actives(state))} "
+                f"(trade {entries_today + 1} of "
+                f"{MAX_ENTRIES_PER_DAY} today)"
+                f"{' · BE lock arms at +2R' if tag == BE_STRATEGY else ''}\n"
                 f"Context: {fmt_context(ctx)}")
         if _alert(strat, text, t, chat_id, dry_run, now):
             maybe_chart_snapshot(
                 strat, "ENTRY", side, f"entry ${entry:,.2f}", t,
                 chat_id, dry_run, now,
-                drawings=entry_drawings(slot["active"]))
+                drawings=entry_drawings(new_trade))
         log_event({"type": "entry", "strategy": tag, "time": fmt_dt(t),
                    "side": side, "entry": round(entry, 2),
                    "stop": round(stop, 2), "target": round(target, 2),
@@ -2020,11 +2105,12 @@ def advance_state(ind_bars, state, now, chat_id, dry_run,
     closed bars newer than state['last_bar']. Mutates and saves state,
     logs events, sends alerts. Returns (state, processed_count).
 
-    Per bar, in order: exits (both strategies, so a same-bar exit
-    frees the shared slot), pending retest resolution (Prime first),
-    then breakout claim (Prime first; a strategy that had a pending
-    or active trade at bar start cannot claim that bar -- the
-    original single-strategy behavior, preserved per strategy)."""
+    Per bar, in order: exits (all open trades, both strategies),
+    pending retest resolution (Prime first), then breakout claim
+    (Prime first; a strategy that already has a pending setup
+    cannot claim another -- one pending per strategy, one claim
+    per breakout -- but open trades never block a claim or entry:
+    multi-position, 2026-12-18, Master B)."""
     normalize_state(state)
     closed = closed_bars(ind_bars, now)  # timestamp-closed only
     if not closed:
@@ -2063,21 +2149,20 @@ def advance_state(ind_bars, state, now, chat_id, dry_run,
             save_state(state)
             continue
         slots = state["strategies"]
-        busy_at_start = {tag: bool(slots[tag].get("pending")
-                                   or slots[tag].get("active"))
+        busy_at_start = {tag: bool(slots[tag].get("pending"))
                          for tag in STRATEGY_ORDER}
 
         # 0. Asia shadow counterfactuals first, so a shadow spawned
         # by this bar's breakeven_lock exit starts next bar.
         _check_shadows(state, row)
 
-        # 1. Active trades: check exits first (frees the shared slot).
+        # 1. Active trades: exit checks for every open trade.
         for tag in STRATEGY_ORDER:
             _check_exit(tag, STRATEGIES[tag], slots[tag], row,
                         chat_id, dry_run, now, state=state)
 
-        # 2. Pending retests: Prime resolves before Asia, so Prime
-        # wins the shared slot when both touch on the same bar.
+        # 2. Pending retests: Prime resolves before Asia (both may
+        # enter on the same bar, subject to the daily caps).
         for tag in STRATEGY_ORDER:
             _resolve_pending(tag, STRATEGIES[tag], slots[tag], state,
                              row, k, feats, chat_id, dry_run, now,
@@ -2087,8 +2172,8 @@ def advance_state(ind_bars, state, now, chat_id, dry_run,
         # window can reach prime (exactly as before, including
         # breakouts formed in Asia/gap hours); Asia claims only what
         # Prime did not, if its window can reach Asia hours. A
-        # strategy busy at bar start cannot claim this bar; the other
-        # strategy's pending/active does not block a claim.
+        # strategy with a pending setup cannot claim another; open
+        # trades do not block a claim (multi-position).
         direction = 0
         if row["close"] > row["upper"]:
             direction = 1
@@ -2104,7 +2189,7 @@ def advance_state(ind_bars, state, now, chat_id, dry_run,
                 if busy_at_start[tag]:
                     continue
                 slot = slots[tag]
-                if slot.get("pending") or slot.get("active"):
+                if slot.get("pending"):
                     continue
                 if not window_reaches_session(t, STRATEGIES[tag]):
                     continue
