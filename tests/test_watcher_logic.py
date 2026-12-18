@@ -386,7 +386,7 @@ class TestIntelligentBot(unittest.TestCase):
     def test_brain_file_loads_and_fails_open(self):
         m = w.load_bot_memory()
         self.assertIsInstance(m, dict)
-        self.assertEqual(m.get("version"), "1.1.12")
+        self.assertEqual(m.get("version"), "1.1.13")
         self.assertEqual(m.get("strategy", {}).get("retest_window_bars"), 12)
         # Missing file -> {} (fail-open, no exception).
         self.assertEqual(w.load_bot_memory("/nonexistent/bot_memory.json"), {})
@@ -499,7 +499,7 @@ class TestAliveNotes(unittest.TestCase):
         self.assertIn("Watching tonight", text)
         self.assertIn("v13", text)
         self.assertIn("retest-12", text)
-        self.assertIn("brain v1.1.12", text)
+        self.assertIn("brain v1.1.13", text)
         self.assertIn("prime 18:00", text)
         self.assertEqual(len(self.sent), 1)
         notes = json.loads((Path(self.tmp.name)
@@ -3330,7 +3330,8 @@ class TestPaperOnlyExitLabelling(unittest.TestCase):
 class TestMultiPosition(unittest.TestCase):
     """Multi-position entries (2026-12-18, Master B): any eligible
     setup may enter while other trades are open; binding limits
-    are max 3 entries/day combined + $300 realised daily loss."""
+    are max 3 entries/day combined + $300 realised daily loss +
+    max 3 trades open at once across days (open cap)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -3565,6 +3566,110 @@ class TestMultiPosition(unittest.TestCase):
         self.assertTrue(w.demo_exit_notified(
             "2026-12-14 23:00:00+07:00", "prime"))
 
+    @staticmethod
+    def _open_trade(strategy, entry_time, entry=3550.0, stop=3500.0,
+                    target=3700.0):
+        tr = {"dir": 1, "strategy": strategy, "entry": entry,
+              "stop": stop, "target": target,
+              "stop_dist": entry - stop, "entry_time": entry_time,
+              "bars_held": 10, "ctx": None}
+        if strategy == "asia":
+            tr.update({"be_armed": False, "be_stop": None})
+        return tr
+
+    def test_open_cap_blocks_fourth_across_days(self):
+        # 3 open from earlier days (2 Prime + 1 Asia): today's
+        # eligible Asia retest is blocked by the open cap even
+        # though the daily entry cap is untouched.
+        state = self._state(
+            asia_active=[self._open_trade(
+                "asia", "2026-12-04 10:00:00+07:00")],
+            asia_pending=self._asia_pending())
+        state["strategies"]["prime"]["active"] = [
+            self._open_trade("prime", "2026-12-03 19:00:00+07:00"),
+            self._open_trade("prime", "2026-12-04 20:00:00+07:00")]
+        out = self._run([
+            ("2026-12-07T09:45:00+07:00", 3600, 3601, 3599, 3600),
+            ("2026-12-07T10:00:00+07:00", 3610, 3611, 3599.5, 3600.5),
+            ("2026-12-07T10:15:00+07:00", 3600, 3601, 3599, 3600),
+        ], state, "2026-12-07T10:30:00+07:00")
+        blocked = [e for e in self._events()
+                   if e["type"] == "blocked"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["reason"], "open_cap")
+        self.assertIn("open cap", out)
+        self.assertIn("already 3 trades open", out)
+        self.assertEqual(
+            [e for e in self._events() if e["type"] == "entry"], [])
+        self.assertEqual(len(w.all_actives(state)), 3)
+        self.assertIsNone(state["strategies"]["asia"]["pending"])
+
+    def test_open_cap_exit_frees_slot_same_bar(self):
+        # One of the 3 open trades stops on the touch bar; exits
+        # run before pending resolution, so the entry is allowed.
+        state = self._state(
+            asia_active=[self._open_trade(
+                "asia", "2026-12-04 10:00:00+07:00",
+                entry=3610.0, stop=3605.0, target=3650.0)],
+            asia_pending=self._asia_pending())
+        state["strategies"]["prime"]["active"] = [
+            self._open_trade("prime", "2026-12-03 19:00:00+07:00"),
+            self._open_trade("prime", "2026-12-04 20:00:00+07:00")]
+        out = self._run([
+            ("2026-12-07T09:45:00+07:00", 3600, 3601, 3599, 3600),
+            # Low 3599.5 stops the Asia trade (3605) and touches
+            # the pending level (3601): exit frees the slot.
+            ("2026-12-07T10:00:00+07:00", 3610, 3611, 3599.5, 3600.5),
+            ("2026-12-07T10:15:00+07:00", 3600, 3601, 3599.8, 3600),
+        ], state, "2026-12-07T10:30:00+07:00")
+        self.assertIn("ENTRY", out)
+        self.assertIn("open trades now: 3 of 3 max", out)
+        exits = [e for e in self._events() if e["type"] == "exit"]
+        entries = [e for e in self._events() if e["type"] == "entry"]
+        self.assertEqual(len(exits), 1)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(w.all_actives(state)), 3)
+
+    def test_gate_open_cap_blocks_across_days(self):
+        import auto_trader as at
+        log = Path(self.tmp.name) / "demo_paper_trades.jsonl"
+        opens = [
+            {"type": "entry", "strategy": "prime",
+             "time": "2026-12-03 19:00:00+07:00", "side": "LONG",
+             "entry": 3600.0},
+            {"type": "entry", "strategy": "prime",
+             "time": "2026-12-04 20:00:00+07:00", "side": "LONG",
+             "entry": 3600.0},
+            {"type": "entry", "strategy": "asia",
+             "time": "2026-12-04 10:00:00+07:00", "side": "LONG",
+             "entry": 3600.0}]
+        log.write_text("".join(json.dumps(e) + "\n" for e in opens))
+        order = {"symbol": "XAUUSD", "side": "buy", "volume": 0.1,
+                 "entry": 3600.0, "stop": 3590.0, "target": 3625.0,
+                 "time": "2026-12-07 19:00:00+07:00",
+                 "strategy": "prime"}
+        cfg = json.loads((HERE / "risk_gate"
+                          / "gate_config.json").read_text())
+        res = at.gate_check([order], cfg, paper_log=str(log),
+                            today="2026-12-07")
+        self.assertEqual(res["open_positions"], 3)
+        self.assertEqual(res["results"][0]["verdict"], "BLOCK")
+        self.assertTrue(any("open cap" in r
+                            for r in res["results"][0]["reasons"]))
+        # One closes: 2 open, entry allowed again.
+        log.write_text("".join(json.dumps(e) + "\n" for e in opens)
+                       + json.dumps(
+                           {"type": "exit", "strategy": "asia",
+                            "time": "2026-12-07 10:00:00+07:00",
+                            "side": "LONG", "outcome": "target",
+                            "pnl_usd": 250, "entry": 3600.0,
+                            "entry_time":
+                                "2026-12-04 10:00:00+07:00"}) + "\n")
+        res = at.gate_check([order], cfg, paper_log=str(log),
+                            today="2026-12-07")
+        self.assertEqual(res["open_positions"], 2)
+        self.assertEqual(res["results"][0]["verdict"], "PASS")
+
     def test_gate_open_trade_no_longer_blocks_but_cap_does(self):
         import auto_trader as at
         log = Path(self.tmp.name) / "demo_paper_trades.jsonl"
@@ -3584,13 +3689,15 @@ class TestMultiPosition(unittest.TestCase):
         # Three entries already today: the 4th is capped.
         log.write_text("".join(json.dumps(
             {"type": "entry", "strategy": "prime",
-             "time": f"2026-12-07 1{h}:00:00+07:00",
+             "time": f"2026-12-07 {h}:00:00+07:00",
              "side": "LONG", "entry": 3600.0}) + "\n"
-            for h in (8, 9, 9)))
+            for h in (18, 19, 20)))  # distinct: 3 open + 3 today
         res = at.gate_check([order], cfg, paper_log=str(log),
                             today="2026-12-07")
         self.assertEqual(res["results"][0]["verdict"], "BLOCK")
         self.assertTrue(any("daily limit" in r
+                            for r in res["results"][0]["reasons"]))
+        self.assertTrue(any("open cap" in r
                             for r in res["results"][0]["reasons"]))
 
 

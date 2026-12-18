@@ -100,8 +100,11 @@ DEMO_ACCOUNT_ID = "30000281018"
 # breakout first whenever its retest window can reach prime; Asia
 # only claims breakouts Prime did not. Multi-position entries
 # (2026-12-18, Master B): any eligible setup may enter while other
-# trades are open, subject to combined caps -- max 3 entries/day
-# and $300 realised daily loss (enforced here and in the gate).
+# trades are open, subject to combined caps -- max 3 entries/day,
+# $300 realised daily loss, and max 3 trades OPEN at once across
+# days (open cap added 2026-12-18: the daily cap alone let 3 open
+# Friday trades stack with 3 more Monday, ~$600 risk). Caps are
+# enforced here and in the gate.
 STRATEGIES = {
     "prime": {"tag": "prime", "label": "PRIME", "prefix": "🟢 PRIME · ",
                "start_h": 18, "end_h": 24, "session_name": "prime",
@@ -123,6 +126,7 @@ BE_TRIGGER_R = 2.0
 BE_LOCK_R = 0.2
 MAX_ENTRIES_PER_DAY = 3
 MAX_DAILY_LOSS_USD = 300
+MAX_OPEN_TRADES = 3  # total open, both strategies, across days
 
 
 def state_path():
@@ -1857,8 +1861,8 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
                      chat_id, dry_run, now, live_batch=False):
     """Retest resolution for one strategy's pending setup on this bar:
     entry, no-trade (outside session / stop too small / dollar filter
-    / daily caps), expiry, or mid-window progress note. Open trades
-    never block entry (multi-position, 2026-12-18)."""
+    / open+daily caps), expiry, or mid-window progress note.
+    Multi-position (2026-12-18): entry blocks only at the caps."""
     p = slot.get("pending")
     if not p:
         return
@@ -1922,13 +1926,23 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
                    t, chat_id, dry_run, now)
             slot["pending"] = None
             return
-        # Multi-position (2026-12-18, Master B): open trades never
-        # block an eligible entry. Combined caps do: max 3 entries
-        # per calendar day and $300 realised daily loss, both
-        # strategies together (paper log; gate re-checks for demo).
+        # Multi-position (2026-12-18, Master B): open trades do not
+        # block an eligible entry until the caps bind: max 3 trades
+        # OPEN at once (both strategies, across days -- checked
+        # first, it is the stacking guard), max 3 entries per
+        # calendar day, $300 realised daily loss (paper log; gate
+        # re-checks for demo). Claim/pending were never blocked;
+        # only the entry is, and the pending then expires naturally
+        # (cleared here like the other cap blocks).
         entries_today, pnl_today = daily_caps_status(t)
+        open_count = len(all_actives(state))
         cap_reason = None
-        if entries_today >= MAX_ENTRIES_PER_DAY:
+        if open_count >= MAX_OPEN_TRADES:
+            cap_reason = ("open_cap",
+                          f"open cap — already {open_count} trades "
+                          f"open (max {MAX_OPEN_TRADES} open, "
+                          f"~$300 risk)")
+        elif entries_today >= MAX_ENTRIES_PER_DAY:
             cap_reason = ("daily_cap",
                           f"daily cap — already {entries_today} "
                           f"trades today (max "
@@ -1989,6 +2003,7 @@ def _resolve_pending(tag, strat, slot, state, row, k, feats,
                 f"Size ~{lots} lots (${RISK_USD} risk)\n"
                 f"No time limit · exit on stop/target · "
                 f"open trades now: {len(all_actives(state))} "
+                f"of {MAX_OPEN_TRADES} max "
                 f"(trade {entries_today + 1} of "
                 f"{MAX_ENTRIES_PER_DAY} today)"
                 f"{' · BE lock arms at +2R' if tag == BE_STRATEGY else ''}\n"
@@ -2109,8 +2124,8 @@ def advance_state(ind_bars, state, now, chat_id, dry_run,
     pending retest resolution (Prime first), then breakout claim
     (Prime first; a strategy that already has a pending setup
     cannot claim another -- one pending per strategy, one claim
-    per breakout -- but open trades never block a claim or entry:
-    multi-position, 2026-12-18, Master B)."""
+    per breakout -- open trades never block a claim, and block an
+    entry only at the open/daily caps: multi-position, 2026-12-18)."""
     normalize_state(state)
     closed = closed_bars(ind_bars, now)  # timestamp-closed only
     if not closed:
@@ -2162,7 +2177,8 @@ def advance_state(ind_bars, state, now, chat_id, dry_run,
                         chat_id, dry_run, now, state=state)
 
         # 2. Pending retests: Prime resolves before Asia (both may
-        # enter on the same bar, subject to the daily caps).
+        # enter on the same bar, subject to the open/daily caps;
+        # exits above already freed their open slots).
         for tag in STRATEGY_ORDER:
             _resolve_pending(tag, STRATEGIES[tag], slots[tag], state,
                              row, k, feats, chat_id, dry_run, now,

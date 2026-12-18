@@ -12,8 +12,8 @@ credentials/config are not in this package at all.
 Per new entry:
   1. Snapshot the demo account (balance + open positions).
      Multi-position (2026-12-18, Master B): tracked open positions
-     never block a new eligible entry (max 3 entries/day + $300
-     realised daily loss caps bind, via the gate); an UNTRACKED
+     block only at the caps (max 3 open across days, max 3
+     entries/day, $300 realised daily loss, via the gate); an UNTRACKED
      real position (manual/unknown) still skips for safety.
   2. Balance guard: balance must cover the trade's actual risk, and warn
      when balance is under 10x the risk target.
@@ -840,7 +840,7 @@ def main(argv=None):
 
     # --- entries: every new paper trade not yet seen, Prime first
     # then Asia, chronological within a strategy. Multi-position:
-    # open trades never block; the gate enforces max 3 entries/day
+    # the gate enforces max 3 open across days, max 3 entries/day
     # + $300 realised daily loss combined. ---
     seen = set(tstate["seen_entries"])
     new_entries = []

@@ -79,7 +79,7 @@ import auto_trader as trader  # noqa: E402
 from telegram import send_telegram  # noqa: E402
 from sync import state_version as _state_version, write_snapshot  # noqa: E402
 
-VERSION = "1.1.13-homedroid"
+VERSION = "1.1.14-homedroid"
 STATUS = {"status": "starting", "last_run": None,
           "last_successful_run": None, "last_bar": None,
           "pending": None, "active": None,
@@ -544,6 +544,7 @@ def session_recap_text(tag, session_date):
 
     reason_labels = {"usd_bias": "dollar filter",
                      "slot_occupied": "slot occupied",
+                     "open_cap": "open cap (3 open)",
                      "daily_cap": "daily cap (3/day)",
                      "daily_loss_cap": "daily loss cap"}
     reason_counts = {}

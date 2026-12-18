@@ -35,16 +35,21 @@ What blocks an order:
   prime         entry bar outside its strategy session (Prime Mon-Fri
                 18:00-23:00, Asia Mon-Fri 07:00-16:00 Phnom Penh;
                 order field "strategy", default prime)
-  (position     open trades do NOT block -- multi-position since
-                2026-12-18, Master B; daily caps below are binding)
+  open cap      max_open_positions (3) trades already open, both
+                strategies, across days (multi-position since
+                2026-12-18, Master B; the open cap stops Friday's
+                3 open trades stacking with Monday's 3)
   daily limit   more than max_orders_per_day (3) placed today
   daily loss    today's realised P&L already at or past -max_daily_loss_usd
 
 The paper log (files/paper_trades.jsonl) is the source of truth for the
 daily-cap checks when --paper-log is given: today's entry count and
 realised P&L (sum of today's exit pnl_usd), both strategies combined.
---today-pnl overrides the log's figure. Open trades are reported as a
-warning only; they never block (multi-position, 2026-12-18).
+--today-pnl overrides the log's figure. Open trades (entries with no
+later exit, any day) count toward the open cap: at max_open_positions
+(3) a new order blocks. A portfolio file's open positions count too
+(the larger of the two counts, never summed -- they mirror the same
+trades).
 """
 
 import argparse
@@ -68,6 +73,7 @@ DEFAULTS = {
     "min_stop_usd": 2.0,
     "min_rr": 2.0,
     "max_orders_per_day": 3,
+    "max_open_positions": 3,
     "max_daily_loss_usd": 300,
     "prime_start": "18:00",
     "prime_end": "23:00",
@@ -150,12 +156,13 @@ def parse_hhmm(raw):
 
 def paper_log_state(path, today):
     """Read the paper trade log. Returns (open_entry or None, today_pnl_usd,
-    entries_today). An entry is open when no later exit names its entry_time."""
+    entries_today, open_count). An entry is open when no later exit names
+    its entry_time (any day -- open trades carry across days)."""
     open_entry = None
     today_pnl = 0.0
     entries_today = 0
     if not path or not os.path.exists(path):
-        return open_entry, today_pnl, entries_today
+        return open_entry, today_pnl, entries_today, 0
     entries = {}  # (entry_time, strategy) -> entry event
     closed = set()
     with open(path, encoding="utf-8") as fh:
@@ -181,10 +188,12 @@ def paper_log_state(path, today):
                 closed.add((str(ev.get("entry_time")), strategy))
                 if when and when.date().isoformat() == today:
                     today_pnl += _f(ev.get("pnl_usd")) or 0.0
+    open_count = 0
     for key, ev in entries.items():
         if key not in closed:
             open_entry = ev
-    return open_entry, today_pnl, entries_today
+            open_count += 1
+    return open_entry, today_pnl, entries_today, open_count
 
 
 def placed_today(state, today):
@@ -206,7 +215,7 @@ def check(orders, cfg, portfolio=None, state=None, today=None,
     today = today or datetime.date.today().isoformat()
     prime_start = parse_hhmm(c.get("prime_start"))
     prime_end = parse_hhmm(c.get("prime_end"))
-    open_entry, log_pnl, log_entries_today = paper_log_state(paper_log, today)
+    open_entry, log_pnl, log_entries_today, log_open = paper_log_state(paper_log, today)
     if today_pnl is None:
         today_pnl = log_pnl
     done_today = placed_today(state, today)
@@ -220,17 +229,22 @@ def check(orders, cfg, portfolio=None, state=None, today=None,
         warnings.append("paper log not found at %s: daily-cap checks skipped"
                         % paper_log)
     if open_entry:
-        warnings.append("a trade is already open, allowed (entered %s, %s @ %s)"
-                        % (open_entry.get("time"), open_entry.get("side"),
+        warnings.append("%d trade(s) already open (latest entered %s, %s @ %s)"
+                        % (log_open, open_entry.get("time"),
+                           open_entry.get("side"),
                            _num(open_entry.get("entry")) if _f(open_entry.get("entry")) else "?"))
-    open_blocked = open_entry is not None
     portfolio_open = False
+    portfolio_count = 0
     if portfolio:
         for p in portfolio.get("positions", []) or []:
             sym = str(p.get("symbol") or p.get("ticker") or "").upper().replace("/", "")
             if sym and p.get("status", "open") == "open":
                 portfolio_open = True
+                portfolio_count += 1
                 warnings.append("portfolio shows an open %s position" % sym)
+    # Open cap counts paper-log opens and portfolio opens as mirrors
+    # of the same trades: take the larger, never the sum.
+    open_count = max(log_open, portfolio_count)
     seen = set()
 
     for i, o in enumerate(orders, 1):
@@ -331,11 +345,17 @@ def check(orders, cfg, portfolio=None, state=None, today=None,
         elif o.get("time") is None:
             warns.append("no time given: prime-hours check skipped")
 
-        # Multi-position (2026-12-18, Master B): open trades never
-        # block an eligible entry, and same-side repeats are fine.
-        # The binding limits are the daily caps below: max 3
-        # entries/day combined and $300 realised daily loss.
+        # Multi-position (2026-12-18, Master B): same-side repeats
+        # are fine; binding limits are the open cap (max 3 open
+        # across days) and the daily caps below. Orders passed
+        # earlier in this batch count as open too.
         key = (sym, side)
+        passed_open = sum(1 for r in results if r["verdict"] == "PASS")
+        open_cap = int(c.get("max_open_positions") or 0)
+        if open_cap and open_count + passed_open >= open_cap:
+            reasons.append("open cap: %d trade(s) already open, your limit is "
+                           "%d open at once (~$300 risk)"
+                           % (open_count + passed_open, open_cap))
 
         # daily limit: 3 trades a day
         passed_so_far = sum(1 for r in results if r["verdict"] == "PASS")
@@ -370,6 +390,7 @@ def check(orders, cfg, portfolio=None, state=None, today=None,
         "today_pnl_usd": round(today_pnl, 2) if today_pnl is not None else None,
         "trades_today": count_today,
         "open_trade": bool(open_entry or portfolio_open),
+        "open_positions": open_count,
         "results": results,
         "pass": sum(1 for r in results if r["verdict"] == "PASS"),
         "block": sum(1 for r in results if r["verdict"] == "BLOCK"),

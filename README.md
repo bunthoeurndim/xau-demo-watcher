@@ -16,15 +16,18 @@ exit only on stop/target, plus Asia breakeven+lock; a position may
 stay open across sessions/weekend), **multi-position entries**
 (2026-12-18, Master B: any eligible setup may enter while other
 trades are open — same or other strategy — subject to max 3
-entries/day combined and $300 realised daily loss; open risk can
-therefore reach 3x$100 across days),
+entries/day combined, $300 realised daily loss, and **max 3 trades
+open at once across days** (open cap, same evening: the daily cap
+alone let Friday's 3 open trades stack with Monday's 3, ~$600
+risk; entry alerts show the open count, blocked entries log
+`open_cap`), so open risk stays ~3x$100),
 $100 risk/trade, lots floored (never rounded up). USD-bias filter:
 only trade with the dollar trend (EUR/USD daily close vs 10-day MA,
 prior-day read from the demo Exness feed; longs only when EUR/USD
 above its MA, shorts only when below).
 
 Two parallel strategies, same rule, separate tagged tracking,
-combined daily caps (max 3 entries/day, $300 daily loss): **PRIME** entries 18:00–24:00 Mon–Fri Asia/Phnom_Penh
+combined caps (max 3 entries/day, $300 daily loss, max 3 open): **PRIME** entries 18:00–24:00 Mon–Fri Asia/Phnom_Penh
 (original rule, the real-money gate strategy, claims breakouts
 first) and **ASIA** entries 07:00–16:00 (experiment, thin
 out-of-sample backtest; judged on its own record). Prime backtest:
@@ -124,7 +127,7 @@ degrades to `false`/`0`/`null` and never breaks `/health`.
 | `ws_events.py` | Server Events WebSocket instant TP/SL alerts (v1.1.9): stdlib RFC 6455 client, DEMO-only, fail-open; dedupe marker `demo_exit_notified` in trader state suppresses the duplicate 15-min paper exit alert. Health: `ws_connected`, `ws_last_event_at`. |
 | `exness_client.py` | Exness API client (Ed25519 signing, GET retry x3, writes never retried). |
 | `telegram.py` | Direct `api.telegram.org/bot<token>/sendMessage` + `sendPhoto` sender. |
-| `risk_gate/check.py` + `risk_gate/gate_config.json` | Pre-trade risk gate ($100 risk, $2 min stop, 1:2 RR, multi-position, prime hours, max 3/day, $300 daily loss cap). |
+| `risk_gate/check.py` + `risk_gate/gate_config.json` | Pre-trade risk gate ($100 risk, $2 min stop, 1:2 RR, multi-position max 3 open, prime hours, max 3/day, $300 daily loss cap). |
 | `config_demo.json` | Demo config (account 30000281018, USD, $100 risk, mode live). |
 | `sync.py` | State-sync snapshot/push/pull for the VM fallback. |
 | `watchdog.py` | VM-side fallback watchdog (lightweight, no LLM). |
